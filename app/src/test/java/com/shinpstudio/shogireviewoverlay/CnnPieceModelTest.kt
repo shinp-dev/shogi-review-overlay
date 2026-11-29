@@ -52,6 +52,6 @@ class CnnPieceModelTest {
             }
         }
         assertEquals(85, total)
-        assertTrue(accepted >= 84)
+        assertEquals(total, accepted)
     }
 }
