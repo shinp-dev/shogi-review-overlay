@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.Context
-import android.content.res.Configuration
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -17,15 +16,13 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.Toast
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
-import android.view.MotionEvent
-import android.view.WindowInsets
 import android.view.View
 import android.view.WindowManager
 
@@ -100,7 +97,6 @@ class OverlayService : Service() {
     private var uncertainDy = 0
     @Volatile private var calibrating = false
     private var controls: LinearLayout? = null
-    private var controlStatus: TextView? = null
     private var adjustButton: Button? = null
     private var analyzeButton: Button? = null
     private var statusMessage = "枠を合わせ、解析ボタンを押してください"
@@ -245,8 +241,13 @@ class OverlayService : Service() {
 
     private fun setStatus(message: String) {
         statusMessage = message
-        controlStatus?.text = message
         refreshScanControls()
+        if (!ReviewCaptureService.isScanBusy() &&
+            (message.contains("失敗") || message.contains("できません") ||
+                message.contains("押し直して") || message.contains("認識でき") ||
+                message.contains("画面共有を開始") || message.contains("不確実"))) {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun refreshScanControls() {
@@ -254,6 +255,7 @@ class OverlayService : Service() {
         analyzeButton?.apply {
             isEnabled = !busy && !calibrating
             text = if (busy) "解析中…" else "局面を解析"
+            contentDescription = "$text。$statusMessage"
         }
         adjustButton?.isEnabled = !busy
     }
@@ -261,25 +263,8 @@ class OverlayService : Service() {
     private fun clearControls() {
         controls?.let { try { windows.removeView(it) } catch (_: Exception) {} }
         controls = null
-        controlStatus = null
         adjustButton = null
         analyzeButton = null
-    }
-
-    private fun panelPositionKey() =
-        "review_panel_bottom_dp_" + resources.configuration.orientation
-
-    @Suppress("DEPRECATION")
-    private fun availablePanelHeight(): Int {
-        return if (Build.VERSION.SDK_INT >= 30) {
-            val metrics = windows.currentWindowMetrics
-            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
-                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
-            )
-            (metrics.bounds.height() - insets.top - insets.bottom).coerceAtLeast(0)
-        } else {
-            resources.displayMetrics.heightPixels
-        }
     }
 
     private fun controlBackground(primary: Boolean): RippleDrawable {
@@ -292,14 +277,6 @@ class OverlayService : Service() {
             addState(intArrayOf(), surface(if (primary) 0xFF137365.toInt() else 0xFF465363.toInt()))
         }
         return RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), states, null)
-    }
-
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        if (controls != null && !closing) {
-            clearControls()
-            ensureControls()
-        }
     }
 
     private fun ensureControls() {
@@ -317,23 +294,6 @@ class OverlayService : Service() {
                 cornerRadius = dp(13).toFloat()
             }
         }
-        controlStatus = TextView(this).apply {
-            text = statusMessage
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            maxLines = 2
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        val dragHandle = TextView(this).apply {
-            text = "⠿ 上下にドラッグして移動"
-            textSize = 11f
-            setTextColor(0xFFDCE3EA.toInt())
-            gravity = Gravity.CENTER
-            contentDescription = "操作パネルの移動ハンドル"
-        }
-        panel.addView(dragHandle, LinearLayout.LayoutParams(-1, dp(28)))
-        panel.addView(controlStatus, LinearLayout.LayoutParams(-1, -2))
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         fun addButton(label: String, weight: Float = 1f, primary: Boolean = false, click: () -> Unit): Button {
             val button = Button(this).apply {
@@ -353,7 +313,7 @@ class OverlayService : Service() {
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setOnClickListener { click() }
             }
-            buttons.addView(button, LinearLayout.LayoutParams(0, dp(56), weight).apply {
+            buttons.addView(button, LinearLayout.LayoutParams(0, dp(44), weight).apply {
                 if (buttons.childCount > 0) marginStart = dp(6)
             })
             return button
@@ -372,9 +332,7 @@ class OverlayService : Service() {
             else if (ReviewCaptureService.requestScan()) setStatus("盤面を解析しています")
             else setStatus("設定画面で画面共有を開始してください")
         }
-        panel.addView(buttons, LinearLayout.LayoutParams(-1, -2).apply {
-            topMargin = dp(5)
-        })
+        panel.addView(buttons, LinearLayout.LayoutParams(-1, -2))
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -383,54 +341,16 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = dp(OverlaySettings.preferences(this@OverlayService).getInt(panelPositionKey(), 18)
-                .coerceIn(0, 2000))
+            y = dp(18)
             width = (resources.displayMetrics.widthPixels - dp(24)).coerceAtLeast(dp(160))
             alpha = 0.9f
-        }
-        fun movePanel(bottom: Int) {
-            if (controls !== panel || !panel.isAttachedToWindow || panel.height <= 0) return
-            val maxBottom = (availablePanelHeight() - panel.height).coerceAtLeast(0)
-            val next = bottom.coerceIn(0, maxBottom)
-            if (next != params.y) {
-                params.y = next
-                try { windows.updateViewLayout(panel, params) }
-                catch (error: Exception) { Log.w("ShogiOverlay", "Panel move failed", error) }
-            }
-        }
-        var startY = 0f
-        var startBottom = 0
-        dragHandle.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    startY = event.rawY
-                    startBottom = params.y
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    movePanel(startBottom + (startY - event.rawY).toInt())
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    OverlaySettings.preferences(this).edit()
-                        .putInt(panelPositionKey(), (params.y / resources.displayMetrics.density).toInt())
-                        .apply()
-                    true
-                }
-                else -> false
-            }
-        }
-        panel.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
-            if (bottom - top != oldBottom - oldTop) panel.post { movePanel(params.y) }
         }
         try {
             windows.addView(panel, params)
             controls = panel
             panel.visibility = if (capturingFrame) View.INVISIBLE else View.VISIBLE
             refreshScanControls()
-            panel.post { movePanel(params.y) }
         } catch (e: Exception) {
-            controlStatus = null
             adjustButton = null
             analyzeButton = null
             Log.e("ShogiOverlay", "Control panel could not be displayed", e)
