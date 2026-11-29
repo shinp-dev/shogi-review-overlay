@@ -41,8 +41,8 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(38), dp(18), dp(30))
-            setBackgroundColor(0xFFF4F8FB.toInt())
+            setPadding(dp(16), dp(16), dp(16), dp(20))
+            setBackgroundColor(0xFFF2F0F7.toInt())
         }
         scroll.addView(content)
 
@@ -50,7 +50,8 @@ class MainActivity : Activity() {
             TextView(this).apply {
                 this.text = message
                 textSize = size
-                setTextColor(if (size >= 18f) 0xFF20597A.toInt() else Color.DKGRAY)
+                setTextColor(if (size >= 18f) 0xFF40346B.toInt() else 0xFF373442.toInt())
+                if (size >= 18f) { setTypeface(typeface, android.graphics.Typeface.BOLD); isAccessibilityHeading = true }
                 setPadding(0, dp(7), 0, dp(7))
             }
 
@@ -59,25 +60,22 @@ class MainActivity : Activity() {
             val view = Button(this).apply {
                 text = message
                 isAllCaps = false
-                if (prominent) {
-                    setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF137365.toInt()))
-                    setTextColor(Color.WHITE)
-                }
+                styleButton(this, prominent)
                 setOnClickListener { handler() }
             }
-            destination.addView(view, LinearLayout.LayoutParams(-1, dp(52)))
+            destination.addView(view, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         }
 
         fun expandable(label: String): LinearLayout {
             val toggle = Button(this).apply {
                 text = "$label ＋"
-                isAllCaps = false
+                styleButton(this, false)
             }
             val body = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 visibility = View.GONE
             }
-            content.addView(toggle, LinearLayout.LayoutParams(-1, dp(48)))
+            content.addView(toggle, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
             content.addView(body)
             toggle.setOnClickListener {
                 val open = body.visibility != View.VISIBLE
@@ -87,12 +85,12 @@ class MainActivity : Activity() {
             return body
         }
 
-        content.addView(text("将棋レビュー・オーバーレイ", 23f))
+        content.addView(text("将棋レビュー", 26f))
         content.addView(text("対局後の振り返り専用です。対局中には使用しないでください。", 14f))
-        content.addView(text("駒認識は白黒画像比較（上下左右8%を除外）、探索はやねうら王Material版です。不確実な場合はSFENを手入力できます。", 13f))
+        content.addView(text("端末内のやねうら王で解析します。認識が難しい局面はSFENを手入力できます。", 13f))
         content.addView(text("対象アプリ", 18f))
         val targetSelector = RadioGroup(this).apply {
-            orientation = RadioGroup.HORIZONTAL
+            orientation = if (resources.configuration.screenWidthDp < 360 || resources.configuration.fontScale >= 1.3f) RadioGroup.VERTICAL else RadioGroup.HORIZONTAL
             val wars = RadioButton(this@MainActivity).apply {
                 id = View.generateViewId()
                 text = "将棋ウォーズ"
@@ -130,6 +128,7 @@ class MainActivity : Activity() {
         }
 
         content.addView(text("解析設定", 18f))
+        content.addView(text("設定は変更すると自動保存されます。", 13f))
         content.addView(text("振り返り時の手番"))
         switchTurn@ run {
             val toggle = Switch(this).apply {
@@ -272,11 +271,54 @@ class MainActivity : Activity() {
                 ?: "表示状態を取得できません"
         }
         destination = content
+        groupCards(content)
+        scroll.isFillViewport = true
+        scroll.fitsSystemWindows = true
         setContentView(scroll)
 
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
+    }
+
+    private fun surface(fill: Int, radius: Int) = android.graphics.drawable.GradientDrawable().apply {
+        setColor(fill)
+        cornerRadius = dp(radius).toFloat()
+    }
+
+    private fun styleButton(button: Button, primary: Boolean) = with(button) {
+        isAllCaps = false
+        minHeight = dp(48)
+        stateListAnimator = null
+        backgroundTintList = null
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setTextColor(if (primary) Color.WHITE else 0xFF40346B.toInt())
+        background = android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x3340346B),
+            surface(if (primary) 0xFF40346B.toInt() else 0xFFECE8F5.toInt(), 12), null)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+    }
+
+    private fun groupCards(content: LinearLayout) {
+        val views = mutableListOf<View>()
+        while (content.childCount > 0) {
+            val child = content.getChildAt(0)
+            content.removeViewAt(0)
+            views.add(child)
+        }
+        var card: LinearLayout? = null
+        for (child in views) {
+            if (card == null || (child is TextView && child.isAccessibilityHeading)) {
+                card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = surface(Color.WHITE, 18)
+                    setPadding(dp(16), dp(16), dp(16), dp(16))
+                }
+                content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+            }
+            card!!.addView(child, LinearLayout.LayoutParams(-1, -2))
+            if (child is Switch) child.minHeight = dp(48)
+        }
     }
 
     private fun requestOverlayPermission() {
