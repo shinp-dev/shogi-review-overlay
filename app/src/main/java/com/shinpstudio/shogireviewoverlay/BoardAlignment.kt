@@ -34,6 +34,23 @@ internal object BoardAlignment {
             get() = abs(dx) + abs(dy)
     }
 
+    /** Cache exact CNN inputs per square and offset. No approximate image match. */
+    internal class CnnCache {
+        private data class Entry(val input: FloatArray, val result: PieceTemplateModel.Result)
+        private val entries = HashMap<Triple<Int, Int, Int>, Entry>()
+        var preferred: Pair<Int, Int> = 0 to 0
+        fun clear() { entries.clear(); preferred = 0 to 0 }
+        fun match(dx: Int, dy: Int, square: Int, input: FloatArray,
+                  classifier: CnnPieceModel): PieceTemplateModel.Result {
+            val key = Triple(dx, dy, square)
+            val previous = entries[key]
+            if (previous != null && previous.input.contentEquals(input)) return previous.result
+            val result = classifier.match(input)
+            entries[key] = Entry(input, result)
+            return result
+        }
+    }
+
     private fun evaluate(
         pixels: IntArray,
         width: Int,
@@ -43,7 +60,8 @@ internal object BoardAlignment {
         classifier: PieceTemplateModel?,
         dx: Int,
         dy: Int,
-        cnn: CnnPieceModel? = null
+        cnn: CnnPieceModel? = null,
+        cache: CnnCache? = null
     ): Scan {
         val board = MutableList<Piece?>(81) { null }
         val uncertainSquares = mutableListOf<Int>()
@@ -51,10 +69,11 @@ internal object BoardAlignment {
         var total = 0.0
         var minScore = 1.0
         for (square in 0..80) {
-            val result = if (cnn != null) cnn.match(CnnPieceModel.sample(
-                pixels, width, height, rect.left + dx, rect.top + dy,
-                rect.width(), rect.height(), square, inset
-            )) else requireNotNull(classifier).match(PieceTemplateModel.sample(
+            val result = if (cnn != null) {
+                val input = CnnPieceModel.sample(pixels, width, height, rect.left + dx,
+                    rect.top + dy, rect.width(), rect.height(), square, inset)
+                cache?.match(dx, dy, square, input, cnn) ?: cnn.match(input)
+            } else requireNotNull(classifier).match(PieceTemplateModel.sample(
                 pixels, width, height, rect.left + dx, rect.top + dy,
                 rect.width(), rect.height(), square, inset
             ))
@@ -121,20 +140,25 @@ internal object BoardAlignment {
     /** One CNN pass in the usual case; at most four small corrective passes. */
     fun findCnn(
         pixels: IntArray, width: Int, height: Int, rect: RectF,
-        inset: Float, classifier: CnnPieceModel
+        inset: Float, classifier: CnnPieceModel, cache: CnnCache? = null
     ): Scan {
         fun scan(dx: Int, dy: Int) = evaluate(
-            pixels, width, height, rect, inset, null, dx, dy, classifier
+            pixels, width, height, rect, inset, null, dx, dy, classifier, cache
         )
-        var winner = scan(0, 0)
-        if (winner.reliable && winner.occupied >= 2) return winner
-        for ((dx, dy) in listOf(2 to 0, -2 to 0, 0 to 2, 0 to -2)) {
-            if (rect.left + dx < 0 || rect.top + dy < 0 ||
-                rect.right + dx > width || rect.bottom + dy > height) continue
-            val candidate = scan(dx, dy)
-            if (better(candidate, winner)) winner = candidate
-            if (winner.reliable) break
+        fun inside(dx: Int, dy: Int) = rect.left + dx >= 0 && rect.top + dy >= 0 &&
+            rect.right + dx <= width && rect.bottom + dy <= height
+        val preferred = cache?.preferred ?: (0 to 0)
+        val offsets = (listOf(preferred, 0 to 0, 2 to 0, -2 to 0, 0 to 2, 0 to -2))
+            .distinct().filter { inside(it.first, it.second) }
+        var winner = scan(offsets.first().first, offsets.first().second)
+        if (!winner.reliable || winner.occupied < 2) {
+            for ((dx, dy) in offsets.drop(1)) {
+                val candidate = scan(dx, dy)
+                if (better(candidate, winner)) winner = candidate
+                if (winner.reliable) break
+            }
         }
+        if (winner.reliable && winner.occupied >= 2) cache?.preferred = winner.dx to winner.dy
         return winner
     }
 
