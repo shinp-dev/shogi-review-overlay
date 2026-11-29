@@ -25,11 +25,13 @@ class ReviewCaptureService : Service() {
     companion object {
         const val ACTION_START = "reviewcapture.START"
         const val ACTION_STOP = "reviewcapture.STOP"
+        internal const val ACTION_SCAN_STATE = "reviewcapture.SCAN_STATE"
         const val EXTRA_CODE = "projection_code"
         const val EXTRA_DATA = "projection_data"
         private const val CHANNEL = "shogi_capture"
         private const val NOTIFICATION_ID = 311
         @Volatile private var running: ReviewCaptureService? = null
+        internal fun isScanBusy(): Boolean = running?.busy?.get() == true
         fun requestScan(): Boolean {
             val service = running ?: return false
             if (service.stopped) return false
@@ -50,6 +52,12 @@ class ReviewCaptureService : Service() {
 
     private fun sendOverlay(intent: Intent) {
         if (!stopped) OverlayService.deliver(intent, overlayEpoch)
+    }
+    private fun finishScan() {
+        busy.set(false)
+        sendOverlay(Intent(this, OverlayService::class.java).apply {
+            action = ACTION_SCAN_STATE
+        })
     }
     private val pendingFrame = Runnable { grabFrame() }
     private var activeTarget: ReviewTarget? = null
@@ -153,7 +161,7 @@ class ReviewCaptureService : Service() {
     private fun grabFrame() {
         if (stopped || OverlayService.isCalibrating()) {
             endCapture()
-            busy.set(false)
+            finishScan()
             return
         }
         val image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
@@ -163,7 +171,7 @@ class ReviewCaptureService : Service() {
                 return
             }
             endCapture()
-            busy.set(false)
+            finishScan()
             saveStatus("画面を取得できません。解析を押し直してください")
             return
         }
@@ -172,7 +180,7 @@ class ReviewCaptureService : Service() {
             // Resolve it to the full-display capture frame before leaving main.
             val geometry = OverlayService.captureBoard(image.width, image.height)
             if (geometry == null) {
-                busy.set(false)
+                finishScan()
                 saveStatus("盤面枠の表示を待っています")
                 return
             }
@@ -186,11 +194,11 @@ class ReviewCaptureService : Service() {
             work.execute {
                 try { scan(bitmap, geometry, target) } finally {
                     bitmap.recycle()
-                    busy.set(false)
+                    finishScan()
                 }
             }
         } catch (exception: Exception) {
-            busy.set(false)
+            finishScan()
             saveStatus("画面の読み取りに失敗: " + exception.message)
         } finally {
             image.close()
@@ -201,7 +209,7 @@ class ReviewCaptureService : Service() {
     /** No polling: attach the display surface only for an explicit review request. */
     private fun beginCapture() {
         if (stopped || projection == null || !::reader.isInitialized || OverlayService.isCalibrating()) {
-            busy.set(false)
+            finishScan()
             return
         }
         try {
@@ -215,21 +223,21 @@ class ReviewCaptureService : Service() {
             main.postDelayed({
                 if (stopped || OverlayService.isCalibrating()) {
                     endCapture()
-                    busy.set(false)
+                    finishScan()
                 } else {
                     try {
                         virtualDisplay?.surface = reader.surface
                         main.postDelayed(pendingFrame, 350)
                     } catch (error: Exception) {
                         endCapture()
-                        busy.set(false)
+                        finishScan()
                         saveStatus("画面取得開始に失敗: " + error.message)
                     }
                 }
             }, 150)
         } catch (error: Exception) {
             endCapture()
-            busy.set(false)
+            finishScan()
             saveStatus("画面取得準備に失敗: " + error.message)
         }
     }
