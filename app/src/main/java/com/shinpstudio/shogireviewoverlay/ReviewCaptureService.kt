@@ -33,13 +33,8 @@ class ReviewCaptureService : Service() {
         fun requestScan(): Boolean {
             val service = running ?: return false
             if (service.stopped) return false
-            service.forceScan.set(true)
-            service.main.post {
-                if (!service.stopped && !service.busy.get()) {
-                    service.main.removeCallbacks(service.nextCapture)
-                    service.main.post(service.nextCapture)
-                }
-            }
+            if (!service.busy.compareAndSet(false, true)) return true
+            service.main.post { service.beginCapture() }
             return true
         }
     }
@@ -50,7 +45,6 @@ class ReviewCaptureService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val work = Executors.newSingleThreadExecutor()
     private val busy = AtomicBoolean(false)
-    private val forceScan = AtomicBoolean(false)
     @Volatile private var stopped = false
     private var overlayEpoch = 0L
 
@@ -59,12 +53,10 @@ class ReviewCaptureService : Service() {
     }
     private val pendingFrame = Runnable { grabFrame() }
     private var activeTarget: ReviewTarget? = null
-    private var lastSfen = ""
-    private var lastBoardSignature = 0L
-    private var lastRejectedSignature = 0L
-    private var lastRejectedAt = 0L
     private var lastState: ShogiPosition? = null
     private lateinit var recognizer: ShogiScreenRecognizer
+    private lateinit var engine: UsiEngine
+    private var frameRetries = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -72,6 +64,7 @@ class ReviewCaptureService : Service() {
             NotificationChannel(CHANNEL, "将棋の盤面認識", NotificationManager.IMPORTANCE_LOW)
         )
         recognizer = ShogiScreenRecognizer(this)
+        engine = UsiEngine(this, keepAlive = true)
     }
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -87,7 +80,7 @@ class ReviewCaptureService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notification = Notification.Builder(this, CHANNEL)
-            .setContentTitle("将棋振り返りを解析中")
+            .setContentTitle("将棋振り返り・手動解析待機中")
             .setContentText("画面取得・駒認識は端末内のみ。対局後レビュー専用です")
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .setOngoing(true)
@@ -124,9 +117,9 @@ class ReviewCaptureService : Service() {
             virtualDisplay = token.createVirtualDisplay(
                 "ShogiReviewCapture", w, h, metrics.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface, null, main
+                null, null, main
             )
-            scheduleCapture()
+            saveStatus("解析ボタンを押してください")
         } catch (exception: Exception) {
             saveStatus("画面取得を開始できません: " + exception.message)
             stopSelf()
@@ -159,14 +152,19 @@ class ReviewCaptureService : Service() {
 
     private fun grabFrame() {
         if (stopped || OverlayService.isCalibrating()) {
-            finishOverlayCapture()
+            endCapture()
             busy.set(false)
             return
         }
         val image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
         if (image == null) {
-            finishOverlayCapture()
+            if (frameRetries++ < 4) {
+                main.postDelayed(pendingFrame, 150)
+                return
+            }
+            endCapture()
             busy.set(false)
+            saveStatus("画面を取得できません。解析を押し直してください")
             return
         }
         try {
@@ -196,83 +194,69 @@ class ReviewCaptureService : Service() {
             saveStatus("画面の読み取りに失敗: " + exception.message)
         } finally {
             image.close()
-            finishOverlayCapture()
+            endCapture()
         }
     }
 
-    private val nextCapture = object : Runnable {
-        override fun run() {
-            if (projection == null || stopped) return
-            if (OverlayService.isCalibrating()) {
-                main.postDelayed(this, 4500)
-                return
-            }
-            if (busy.compareAndSet(false, true) && ::reader.isInitialized) {
-                // Give the display time to redraw without the arrows and
-                // labels. Keep any pending frame for a static board, where
-                // hiding empty candidates might not produce a new image.
-                try {
-                    sendOverlay(Intent(this@ReviewCaptureService, OverlayService::class.java).apply {
-                        action = OverlayService.ACTION_PREPARE_CAPTURE
-                    })
-                } catch (error: Exception) {
-                    reportOverlayFailure("画面取得前の候補の一時非表示に失敗", error)
+    /** No polling: attach the display surface only for an explicit review request. */
+    private fun beginCapture() {
+        if (stopped || projection == null || !::reader.isInitialized || OverlayService.isCalibrating()) {
+            busy.set(false)
+            return
+        }
+        try {
+            // Drop stale frames before attaching the surface for this request.
+            reader.acquireLatestImage()?.close()
+            sendOverlay(Intent(this, OverlayService::class.java).apply {
+                action = OverlayService.ACTION_PREPARE_CAPTURE
+            })
+            frameRetries = 0
+            // Allow the overlay to redraw before the display starts producing frames.
+            main.postDelayed({
+                if (stopped || OverlayService.isCalibrating()) {
+                    endCapture()
+                    busy.set(false)
+                } else {
+                    try {
+                        virtualDisplay?.surface = reader.surface
+                        main.postDelayed(pendingFrame, 350)
+                    } catch (error: Exception) {
+                        endCapture()
+                        busy.set(false)
+                        saveStatus("画面取得開始に失敗: " + error.message)
+                    }
                 }
-                main.postDelayed(pendingFrame, 350)
-            }
-            main.postDelayed(this, 4500)
+            }, 150)
+        } catch (error: Exception) {
+            endCapture()
+            busy.set(false)
+            saveStatus("画面取得準備に失敗: " + error.message)
         }
     }
-    private fun scheduleCapture() { main.postDelayed(nextCapture, 1800) }
 
-    private fun signature(bitmap: Bitmap, geometry: BoardRect): Long {
-        val board = geometry.pixels(bitmap.width, bitmap.height)
-        var hash = 1469598103934665603L
-        for (row in 0..8) for (col in 0..8) for (step in 0..8) {
-            val dx = (step % 3 - 1) * .20f
-            val dy = (step / 3 - 1) * .20f
-            val x = (board.left + (col + .5f + dx) * board.width() / 9)
-                .toInt().coerceIn(0, bitmap.width - 1)
-            val y = (board.top + (row + .5f + dy) * board.height() / 9)
-                .toInt().coerceIn(0, bitmap.height - 1)
-            hash = (hash xor bitmap.getPixel(x, y).toLong()) * 1099511628211L
-        }
-        return hash
+    private fun endCapture() {
+        try { virtualDisplay?.surface = null } catch (_: Exception) {}
+        finishOverlayCapture()
     }
 
     private fun scan(bitmap: Bitmap, geometry: BoardRect, capturedTarget: ReviewTarget) {
         if (stopped || OverlayService.isCalibrating() ||
             OverlaySettings.target(this) != capturedTarget) return
-        val manualScan = forceScan.getAndSet(false)
-        if (manualScan) {
-            lastSfen = ""
-            lastBoardSignature = 0L
-            lastRejectedSignature = 0L
-            lastRejectedAt = 0L
-        }
         val selected = OverlaySettings.target(this)
         if (activeTarget != selected) {
             // Captured state, inventory history, alignment and move count must
             // never be carried across different review applications.
             activeTarget = selected
-            lastSfen = ""
-            lastBoardSignature = 0L
-            lastRejectedSignature = 0L
-            lastRejectedAt = 0L
             lastState = null
+            recognizer.clearCache()
             sendOverlay(Intent(this, OverlayService::class.java).apply {
                 action = OverlayService.ACTION_CLEAR
             })
         }
-        val hash = signature(bitmap, geometry)
-        if (hash == lastBoardSignature && lastSfen.isNotEmpty()) return
-        if (hash == lastRejectedSignature &&
-            SystemClock.elapsedRealtime() - lastRejectedAt < 15000) return
         val prefs = OverlaySettings.preferences(this)
         val turn = if (prefs.getBoolean("black_to_move", true)) Side.BLACK else Side.WHITE
         val state = try {
-            recognizer.recognize(bitmap, geometry, turn, diagnostic = manualScan &&
-                (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+            recognizer.recognize(bitmap, geometry, turn)
         } catch (error: Exception) {
             BoardRecognition(null, "画像認識に失敗: " + error.message, 0)
         }
@@ -286,14 +270,11 @@ class ReviewCaptureService : Service() {
         // Prefer unique one-step tracking (it preserves the true next mover
         // and move number). If replay jumped several moves, Quest's verified
         // holding trays can re-establish a complete position from that frame.
-        val position = inferred ?: state.sfen?.let { Sfen.parse(it) }
+        val direct = state.sfen?.let { Sfen.parse(it) }
+        val position = inferred ?: direct
         if (position == null) {
             // The displayed candidates are cleared; a return to the previous
             // good board must not be skipped as an already displayed result.
-            lastSfen = ""
-            lastBoardSignature = 0L
-            lastRejectedSignature = hash
-            lastRejectedAt = SystemClock.elapsedRealtime()
             sendOverlay(Intent(this, OverlayService::class.java).apply {
                 action = OverlayService.ACTION_CLEAR
                 putExtra("uncertain_squares", state.uncertainSquares.toIntArray())
@@ -302,21 +283,9 @@ class ReviewCaptureService : Service() {
             })
             return
         }
-        lastRejectedSignature = 0L
-        lastRejectedAt = 0L
         val sfen = ReviewStateTracker.format(position)
-        // Even with unchanged SFEN, the board can shift on screen. Keep the
-        // arrows aligned without restarting the engine on the same position.
-        if (sfen == lastSfen) {
-            OverlaySettings.saveAlignment(this, state.offsetX, state.offsetY)
-            sendOverlay(Intent(this, OverlayService::class.java).apply {
-                action = OverlayService.ACTION_REFRESH
-            })
-            lastBoardSignature = hash
-            return
-        }
         try {
-            val values = UsiEngine(this).analyze(
+            val values = engine.analyze(
                 sfen, position, OverlaySettings.count(this),
                 prefs.getInt("think_ms", 1200)
             )
@@ -331,14 +300,10 @@ class ReviewCaptureService : Service() {
             // Only accepted, engine-validated positions may move the overlay.
             OverlaySettings.saveAlignment(this, state.offsetX, state.offsetY)
             sendOverlay(updated)
-            lastSfen = sfen
-            lastBoardSignature = hash
             lastState = position
             prefs.edit().putString("last_auto_sfen", sfen).apply()
             saveStatus("認識・探索成功: " + values.joinToString { it.label })
         } catch (error: Exception) {
-            lastRejectedSignature = hash
-            lastRejectedAt = SystemClock.elapsedRealtime()
             sendOverlay(Intent(this, OverlayService::class.java).apply {
                 action = OverlayService.ACTION_CLEAR
             })
@@ -358,13 +323,16 @@ class ReviewCaptureService : Service() {
     override fun onDestroy() {
         stopped = true
         if (running === this) running = null
-        main.removeCallbacks(nextCapture)
-        main.removeCallbacks(pendingFrame)
+        main.removeCallbacksAndMessages(null)
         virtualDisplay?.release()
         projection?.stop()
         if (::reader.isInitialized) reader.close()
-        if (::recognizer.isInitialized) recognizer.close()
-        work.shutdownNow()
+        // Release the persistent engine off the UI thread, after any active scan.
+        work.execute {
+            if (::recognizer.isInitialized) recognizer.close()
+            if (::engine.isInitialized) engine.close()
+        }
+        work.shutdown()
         OverlayService.deliver(Intent(this, OverlayService::class.java).apply {
             action = OverlayService.ACTION_FINISH_CAPTURE
         }, overlayEpoch)

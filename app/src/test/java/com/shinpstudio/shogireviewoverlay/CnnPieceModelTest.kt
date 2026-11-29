@@ -17,6 +17,21 @@ class CnnPieceModelTest {
         assertNull(result.code)
     }
 
+    @Test fun exactInputCacheReusesOnlyIdenticalInputs() {
+        val cache = BoardAlignment.CnnCache()
+        val first = FloatArray(1024) { .25f }
+        val result = cache.match(0, 0, 10, first, model)
+        assertSame(result, cache.match(0, 0, 10, first.copyOf(), model))
+        val changed = first.copyOf().apply { this[511] = .9f }
+        val updated = cache.match(0, 0, 10, changed, model)
+        assertNotSame(result, updated)
+        assertEquals(model.match(changed), updated)
+        assertNotSame(updated, cache.match(2, 0, 10, changed, model))
+        assertNotSame(updated, cache.match(0, 0, 11, changed, model))
+        cache.clear()
+        assertNotSame(updated, cache.match(0, 0, 10, changed, model))
+    }
+
     @Test fun trainedTemplatesClassifyCorrectlyOrFailClosed() {
         val names = listOf("shogi_quest_templates_v1.txt", "shogi_quest_variants_v1.txt",
             "shogi_quest_promoted_v1.txt", "shogi_templates_v1.txt",
@@ -37,6 +52,6 @@ class CnnPieceModelTest {
             }
         }
         assertEquals(85, total)
-        assertTrue(accepted >= 84)
+        assertEquals(total, accepted)
     }
 }

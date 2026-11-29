@@ -96,7 +96,7 @@ class OverlayService : Service() {
     private var controls: LinearLayout? = null
     private var controlStatus: TextView? = null
     private var adjustButton: Button? = null
-    private var statusMessage = "盤面を待っています（9×9の外周に枠を合わせてください）"
+    private var statusMessage = "枠を合わせ、解析ボタンを押してください"
     private var closing = false
     private var capturingFrame = false
     private var diagnostic = false
@@ -417,7 +417,7 @@ class OverlayService : Service() {
             calibrating = false
             clearControls()
             showPassive()
-            ReviewCaptureService.requestScan()
+            setStatus("枠調整完了。解析ボタンを押してください")
         }
         addWindow(view, calibrationParams())
         ensureControls()

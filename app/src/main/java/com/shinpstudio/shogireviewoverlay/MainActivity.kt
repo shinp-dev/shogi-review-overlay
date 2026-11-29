@@ -120,8 +120,8 @@ class MainActivity : Activity() {
         content.addView(targetSelector)
         content.addView(text("盤面位置はアプリ別に記憶します。開始後に緑枠が出ます。位置が違う場合だけ画面上の「枠調整」を使ってください。", 13f))
 
-        button("盤面解析を開始", prominent = true) { requestReview() }
-        content.addView(text("画面共有を許可し、対象アプリの振り返り画面に移動してください。画面上の「解析」「枠調整」「終了」で操作できます。", 13f))
+        button("手動解析オーバーレイを開始", prominent = true) { requestReview() }
+        content.addView(text("画面共有を許可し、対象アプリの振り返り画面に移動してください。画面上の「解析」を押したときだけ認識・探索します。「枠調整」「終了」で操作できます。", 13f))
         status = text(prefs.getString("last_auto_status", "未解析") ?: "未解析", 14f)
         content.addView(status)
         button("すべて停止") {

@@ -11,7 +11,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /** Real USI MultiPV runner for the native YaneuraOu material edition. */
-class UsiEngine(private val context: Context) {
+class UsiEngine(private val context: Context, private val keepAlive: Boolean = false) : AutoCloseable {
     companion object {
         fun executablePath(context: Context) =
             context.applicationInfo.nativeLibraryDir + "/libshogi_engine.so"
@@ -19,19 +19,46 @@ class UsiEngine(private val context: Context) {
             java.io.File(executablePath(context)).canExecute()
     }
 
+    private class Session(val process: Process, val reader: BufferedReader,
+                          val writer: BufferedWriter, val executor: java.util.concurrent.ExecutorService,
+                          val options: List<String>)
+    private var session: Session? = null
+
+    @Synchronized override fun close() {
+        val active = session ?: return
+        session = null
+        try { active.writer.write("quit\n"); active.writer.flush() } catch (_: Exception) {}
+        active.process.destroy()
+        try {
+            if (!active.process.waitFor(400, TimeUnit.MILLISECONDS)) active.process.destroyForcibly()
+        } catch (_: InterruptedException) {
+            active.process.destroyForcibly()
+            Thread.currentThread().interrupt()
+        }
+        try { active.writer.close() } catch (_: Exception) {}
+        active.executor.shutdownNow()
+    }
+
+    @Synchronized
     fun analyze(sfen: String, position: ShogiPosition, count: Int, millis: Int): List<Candidate> {
         val commands = UsiSearchCommands(count, millis,
             OverlaySettings.threads(context), OverlaySettings.hashMb(context))
         check(isInstalled(context)) { "やねうら王本体がAPKにありません（完全なGitチェックアウトから再ビルドしてください）" }
-        val process = ProcessBuilder(executablePath(context))
-            .directory(context.filesDir)
-            .redirectErrorStream(true)
-            .start()
-        val reader = BufferedReader(InputStreamReader(process.inputStream))
-        val writer = BufferedWriter(OutputStreamWriter(process.outputStream))
-        val executor = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "shogi-usi-reader").apply { isDaemon = true }
+        val options = listOf(commands.multiPv, commands.threadsOption, commands.hashOption)
+        if (session?.let { !it.process.isAlive || it.options != options } == true) close()
+        val fresh = session == null
+        val active = session ?: run {
+            val process = ProcessBuilder(executablePath(context))
+                .directory(context.filesDir).redirectErrorStream(true).start()
+            Session(process, BufferedReader(InputStreamReader(process.inputStream)),
+                BufferedWriter(OutputStreamWriter(process.outputStream)),
+                Executors.newSingleThreadExecutor { runnable ->
+                    Thread(runnable, "shogi-usi-reader").apply { isDaemon = true }
+                }, options).also { session = it }
         }
+        val reader = active.reader
+        val writer = active.writer
+        val executor = active.executor
         fun send(command: String) {
             Log.d("ShogiUsi", "> $command")
             writer.write(command)
@@ -49,16 +76,16 @@ class UsiEngine(private val context: Context) {
             task.get(timeoutMs, TimeUnit.MILLISECONDS)
         }
         try {
-            send("usi")
-            awaitLine("usiok", 4500)
-            send(commands.multiPv)
-            send(commands.threadsOption)
-            send(commands.hashOption)
-            send("setoption name USI_OwnBook value false")
-            send("setoption name BookFile value no_book")
-            send("isready")
-            awaitLine("readyok", 7000)
-            send("usinewgame")
+            if (fresh) {
+                send("usi")
+                awaitLine("usiok", 4500)
+                options.forEach { send(it) }
+                send("setoption name USI_OwnBook value false")
+                send("setoption name BookFile value no_book")
+                send("isready")
+                awaitLine("readyok", 7000)
+                send("usinewgame")
+            }
             send("position sfen $sfen")
 
             val output = executor.submit<Pair<List<UsiPrincipalVariation>, String?>> {
@@ -84,6 +111,7 @@ class UsiEngine(private val context: Context) {
             send(commands.go)
             val (multiPv, bestmove) = output.get(
                 commands.thinkMillis + 6500L, TimeUnit.MILLISECONDS)
+            check(bestmove != null) { "エンジンの探索が完了しませんでした" }
             val legal = ShogiRules.legalMoves(position)
             val parsed = UsiInfoParser.candidates(position, multiPv, bestmove, commands.candidateCount)
             Log.i("ShogiUsi", "legal=${legal.size} pv=${multiPv.map { it.moves.firstOrNull() }} " +
@@ -97,12 +125,11 @@ class UsiEngine(private val context: Context) {
                 }
             }
             return parsed
+        } catch (error: Exception) {
+            close()
+            throw error
         } finally {
-            try { writer.write("quit\n"); writer.flush() } catch (_: Exception) {}
-            try { writer.close() } catch (_: Exception) {}
-            process.destroy()
-            if (!process.waitFor(400, TimeUnit.MILLISECONDS)) process.destroyForcibly()
-            executor.shutdownNow()
+            if (!keepAlive) close()
         }
     }
 }

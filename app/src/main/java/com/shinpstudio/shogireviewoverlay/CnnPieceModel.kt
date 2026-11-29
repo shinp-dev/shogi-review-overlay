@@ -15,8 +15,8 @@ import kotlin.math.exp
 internal class CnnPieceModel(encoded: String) {
     companion object {
         const val CODES = ".PLNSGBRKTUVWXYplnsgbrktuvwxy"
-        private const val MIN_PROBABILITY = .75
-        private const val MIN_MARGIN = .25
+        private const val MIN_PROBABILITY = .65
+        private const val MIN_MARGIN = .15
 
         fun sample(
             pixels: IntArray, width: Int, height: Int,

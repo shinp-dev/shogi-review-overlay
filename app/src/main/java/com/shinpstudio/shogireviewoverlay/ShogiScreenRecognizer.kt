@@ -19,6 +19,10 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
     private val cnnAsset = context.assets.open("shogi_cnn_v1.txt")
         .bufferedReader().use { it.readText() }
     private val cnn = CnnPieceModel(cnnAsset)
+    private val cache = BoardAlignment.CnnCache()
+    private var pixelsBuffer = IntArray(0)
+    private var cacheGeometry = ""
+    fun clearCache() { cache.clear(); cacheGeometry = "" }
 
     private val questHands: QuestHandRecognizer = QuestHandRecognizer(
         context.assets.open("shogi_quest_hand_icons_v1.txt")
@@ -44,11 +48,18 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
         // Read the frame once. All 81*1024 grayscale pixel samples use this array;
         // no per-square Bitmap allocation, OCR call or external dependency.
         val inset = OverlaySettings.preferences(context).getInt("crop_margin_pct", 8).coerceIn(6, 12) / 100f
-        val pixels = IntArray(frame.width * frame.height)
+        val key = "${OverlaySettings.target(context)}:${frame.width}:${frame.height}:$r:$inset"
+        if (key != cacheGeometry) {
+            cache.clear()
+            cacheGeometry = key
+        }
+        if (pixelsBuffer.size != frame.width * frame.height)
+            pixelsBuffer = IntArray(frame.width * frame.height)
+        val pixels = pixelsBuffer
         frame.getPixels(pixels, 0, frame.width, 0, 0, frame.width, frame.height)
 
         val corrected = BoardAlignment.findCnn(
-            pixels, frame.width, frame.height, r, inset, cnn
+            pixels, frame.width, frame.height, r, inset, cnn, cache
         )
         if (diagnostic) {
             // Manual debug scans only. Store exactly the sampled board cells
@@ -134,5 +145,5 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
         )
     }
 
-    override fun close() = Unit
+    override fun close() { clearCache(); pixelsBuffer = IntArray(0) }
 }
