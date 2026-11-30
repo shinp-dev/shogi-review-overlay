@@ -98,6 +98,8 @@ class OverlayService : Service() {
     @Volatile private var calibrating = false
     private var controls: LinearLayout? = null
     private var adjustButton: Button? = null
+    private var resultVisibilityButton: Button? = null
+    private var resultsVisible = true
     private var analyzeButton: Button? = null
     private var analyzeDownButton: Button? = null
     private var recognizedPieces: List<String> = emptyList()
@@ -210,6 +212,7 @@ class OverlayService : Service() {
                 controls?.visibility = View.VISIBLE
             }
             ACTION_START_REVIEW -> {
+                resultsVisible = true
                 clearRecognizedPieces()
                 clearUncertainSquares()
                 values = emptyList()
@@ -296,12 +299,19 @@ class OverlayService : Service() {
             }
         }
         adjustButton?.isEnabled = !busy
+        resultVisibilityButton?.apply {
+            isEnabled = !calibrating
+            text = if (resultsVisible) "非表示" else "表示"
+            contentDescription = if (resultsVisible) "解析結果を非表示" else "解析結果を表示"
+            isSelected = resultsVisible
+        }
     }
 
     private fun clearControls() {
         controls?.let { try { windows.removeView(it) } catch (_: Exception) {} }
         controls = null
         adjustButton = null
+        resultVisibilityButton = null
         analyzeButton = null
         analyzeDownButton = null
     }
@@ -334,7 +344,14 @@ class OverlayService : Service() {
             }
         }
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        fun addButton(label: String, weight: Float = 1f, primary: Boolean = false, click: () -> Unit): Button {
+        fun addButton(
+            label: String,
+            weight: Float = 1f,
+            primary: Boolean = false,
+            fixedWidthLabel: String? = null,
+            minWidthDp: Int = 36,
+            click: () -> Unit
+        ): Button {
             val button = Button(this).apply {
                 text = label
                 textSize = if (primary) 17f else 14f
@@ -352,32 +369,47 @@ class OverlayService : Service() {
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setOnClickListener { click() }
             }
-            buttons.addView(button, LinearLayout.LayoutParams(0, dp(44), weight).apply {
+            val width = fixedWidthLabel?.let {
+                (kotlin.math.ceil(button.paint.measureText(it).toDouble()).toInt() + dp(12))
+                    .coerceAtLeast(dp(minWidthDp))
+            } ?: 0
+            buttons.addView(button, LinearLayout.LayoutParams(width, dp(44), if (fixedWidthLabel == null) weight else 0f).apply {
                 if (buttons.childCount > 0) marginStart = dp(6)
             })
             return button
         }
-        addButton("終了") { stopAll(this) }
-        adjustButton = addButton(if (calibrating) "調整完了" else "枠調整") {
+        addButton("終了", fixedWidthLabel = "終了", minWidthDp = 44) { stopAll(this) }
+        val adjustLabel = if (calibrating) "調整完了" else "枠"
+        adjustButton = addButton(adjustLabel, fixedWidthLabel = adjustLabel) {
             if (!ReviewCaptureService.isScanBusy()) {
                 val calibration = overlayView as? BoardCalibrationView
                 if (calibration != null) calibration.finish()
                 else showCalibration()
             }
         }
+        resultVisibilityButton = addButton("非表示", fixedWidthLabel = "非表示", minWidthDp = 48) {
+            if (!calibrating) {
+                resultsVisible = !resultsVisible
+                (overlayView as? CandidateOverlayView)?.setCandidates(displayedCandidates())
+                refreshScanControls()
+            }
+        }
         fun analyze(turn: Side) {
             if (calibrating) setStatus("先に枠調整を完了してください")
             else if (ReviewCaptureService.isScanBusy()) refreshScanControls()
-            else if (ReviewCaptureService.requestScan(turn)) setStatus("盤面を解析しています")
+            else if (ReviewCaptureService.requestScan(turn)) {
+                resultsVisible = true
+                setStatus("盤面を解析しています")
+            }
             else setStatus("設定画面で画面共有を開始してください")
-        }
-        analyzeButton = addButton("解析", weight = 1.25f, primary = true) { analyze(Side.BLACK) }.apply {
-            setCompoundDrawablesRelativeWithIntrinsicBounds(PieceDirectionDrawable(false), null, null, null)
-            compoundDrawablePadding = dp(2)
-            textSize = 14f
         }
         analyzeDownButton = addButton("解析", weight = 1.25f, primary = true) { analyze(Side.WHITE) }.apply {
             setCompoundDrawablesRelativeWithIntrinsicBounds(PieceDirectionDrawable(true), null, null, null)
+            compoundDrawablePadding = dp(2)
+            textSize = 14f
+        }
+        analyzeButton = addButton("解析", weight = 1.25f, primary = true) { analyze(Side.BLACK) }.apply {
+            setCompoundDrawablesRelativeWithIntrinsicBounds(PieceDirectionDrawable(false), null, null, null)
             compoundDrawablePadding = dp(2)
             textSize = 14f
         }
@@ -401,6 +433,7 @@ class OverlayService : Service() {
             refreshScanControls()
         } catch (e: Exception) {
             adjustButton = null
+            resultVisibilityButton = null
             analyzeButton = null
             analyzeDownButton = null
             Log.e("ShogiOverlay", "Control panel could not be displayed", e)
@@ -502,6 +535,9 @@ class OverlayService : Service() {
         }
     }
 
+    private fun displayedCandidates(): List<OverlayCandidate> =
+        if (resultsVisible) values else emptyList()
+
     private fun showPassive() {
         calibrating = false
         val existing = overlayView as? CandidateOverlayView
@@ -509,7 +545,7 @@ class OverlayService : Service() {
             // Reuse the same window. Recreating a fullscreen application
             // overlay every 4.5 seconds causes flicker and can lose the
             // window when Android briefly suspends our background service.
-            existing.setCandidates(values)
+            existing.setCandidates(displayedCandidates())
             existing.setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             existing.setUncertainSquares(uncertainSquares, uncertainDx, uncertainDy)
             existing.setDiagnostic(diagnostic)
@@ -520,7 +556,7 @@ class OverlayService : Service() {
         }
         clearView()
         val view = CandidateOverlayView(this).apply {
-            setCandidates(values)
+            setCandidates(displayedCandidates())
             setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             setUncertainSquares(uncertainSquares, uncertainDx, uncertainDy)
             setDiagnostic(diagnostic)
