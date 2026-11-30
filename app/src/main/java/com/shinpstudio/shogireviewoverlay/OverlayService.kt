@@ -104,6 +104,7 @@ class OverlayService : Service() {
     private var recognizedDx = 0
     private var recognizedDy = 0
     private var statusMessage = "枠を合わせ、解析ボタンを押してください"
+    private var pendingStatusToast: String? = null
     private var closing = false
     private var capturingFrame = false
     private var diagnostic = false
@@ -183,7 +184,10 @@ class OverlayService : Service() {
         if (closing) return
         when (intent?.action) {
             ACTION_STATUS -> setStatus(intent.getStringExtra("message") ?: "")
-            ReviewCaptureService.ACTION_SCAN_STATE -> refreshScanControls()
+            ReviewCaptureService.ACTION_SCAN_STATE -> {
+                refreshScanControls()
+                showPendingStatusToast()
+            }
             ACTION_PREPARE_CAPTURE -> {
                 capturingFrame = true
                 values = emptyList()
@@ -266,12 +270,20 @@ class OverlayService : Service() {
     private fun setStatus(message: String) {
         statusMessage = message
         refreshScanControls()
-        if (!ReviewCaptureService.isScanBusy() &&
-            (message.contains("失敗") || message.contains("できません") ||
-                message.contains("押し直して") || message.contains("認識でき") ||
-                message.contains("画面共有を開始") || message.contains("不確実"))) {
-            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        pendingStatusToast = message.takeIf {
+            it.contains("失敗") || it.contains("できません") ||
+                it.contains("押し直して") || it.contains("認識でき") ||
+                it.contains("画面共有を開始") || it.contains("不確実") ||
+                it.contains("合法手なし") || it.contains("手番が逆")
         }
+        showPendingStatusToast()
+    }
+
+    private fun showPendingStatusToast() {
+        if (ReviewCaptureService.isScanBusy()) return
+        val message = pendingStatusToast ?: return
+        pendingStatusToast = null
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
     private fun refreshScanControls() {
