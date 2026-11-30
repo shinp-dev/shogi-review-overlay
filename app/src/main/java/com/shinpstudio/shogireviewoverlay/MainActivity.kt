@@ -119,7 +119,7 @@ class MainActivity : Activity() {
         content.addView(text("盤面位置はアプリ別に記憶します。開始後に緑枠が出ます。位置が違う場合だけ画面上の「枠調整」を使ってください。", 13f))
 
         button("手動解析オーバーレイを開始", prominent = true) { requestReview() }
-        content.addView(text("画面共有を許可し、対象アプリの振り返り画面に移動してください。画面上の「解析」を押したときだけ認識・探索します。「枠調整」「終了」で操作できます。", 13f))
+        content.addView(text("画面共有を許可し、対象アプリの振り返り画面に移動してください。画面上で次に指す駒の向きの「解析」を押したときだけ認識・探索します。「枠調整」「終了」で操作できます。", 13f))
         status = text(prefs.getString("last_auto_status", "未解析") ?: "未解析", 14f)
         content.addView(status)
         button("すべて停止") {
@@ -129,17 +129,7 @@ class MainActivity : Activity() {
 
         content.addView(text("解析設定", 18f))
         content.addView(text("設定は変更すると自動保存されます。", 13f))
-        content.addView(text("振り返り時の手番"))
-        switchTurn@ run {
-            val toggle = Switch(this).apply {
-                text = "先手番（OFFなら後手番）"
-                isChecked = prefs.getBoolean("black_to_move", true)
-                setOnCheckedChangeListener { _, checked ->
-                    prefs.edit().putBoolean("black_to_move", checked).apply()
-                }
-            }
-            content.addView(toggle)
-        }
+        content.addView(text("振り返り時の手番は画面上の上向き・下向きの駒ボタンで指定します。", 13f))
         val thinkLabel = text("解析時間: " + prefs.getInt("think_ms", 1200) + "ms（400〜3000ms）")
         content.addView(thinkLabel)
         val thinkSlider = SeekBar(this).apply {
