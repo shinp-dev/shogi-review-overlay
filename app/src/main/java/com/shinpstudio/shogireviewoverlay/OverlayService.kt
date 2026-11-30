@@ -99,6 +99,10 @@ class OverlayService : Service() {
     private var controls: LinearLayout? = null
     private var adjustButton: Button? = null
     private var analyzeButton: Button? = null
+    private var analyzeDownButton: Button? = null
+    private var recognizedPieces: List<String> = emptyList()
+    private var recognizedDx = 0
+    private var recognizedDy = 0
     private var statusMessage = "枠を合わせ、解析ボタンを押してください"
     private var closing = false
     private var capturingFrame = false
@@ -163,6 +167,12 @@ class OverlayService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun clearRecognizedPieces() {
+        recognizedPieces = emptyList()
+        recognizedDx = 0
+        recognizedDy = 0
+    }
+
     private fun clearUncertainSquares() {
         uncertainSquares = intArrayOf()
         uncertainDx = 0
@@ -176,7 +186,15 @@ class OverlayService : Service() {
             ReviewCaptureService.ACTION_SCAN_STATE -> refreshScanControls()
             ACTION_PREPARE_CAPTURE -> {
                 capturingFrame = true
-                (overlayView as? CandidateOverlayView)?.setCapturingFrame(true)
+                values = emptyList()
+                clearRecognizedPieces()
+                clearUncertainSquares()
+                (overlayView as? CandidateOverlayView)?.apply {
+                    setCapturingFrame(true)
+                    setCandidates(values)
+                    setRecognizedPieces(recognizedPieces, 0, 0)
+                    setUncertainSquares(uncertainSquares, 0, 0)
+                }
                 // Avoid reading the control panel as holding pieces. The
                 // green board outline itself stays visible.
                 controls?.visibility = View.INVISIBLE
@@ -188,6 +206,7 @@ class OverlayService : Service() {
                 controls?.visibility = View.VISIBLE
             }
             ACTION_START_REVIEW -> {
+                clearRecognizedPieces()
                 clearUncertainSquares()
                 values = emptyList()
                 diagnostic = false
@@ -195,6 +214,7 @@ class OverlayService : Service() {
                 showPassive()
             }
             ACTION_TEST -> {
+                clearRecognizedPieces()
                 clearUncertainSquares()
                 values = emptyList() // Display test must be independent of stale engine candidates.
                 diagnostic = true
@@ -202,12 +222,16 @@ class OverlayService : Service() {
                 showPassive()
             }
             ACTION_CLEAR -> {
+                clearRecognizedPieces()
                 values = emptyList()
                 clearUncertainSquares()
                 if (!calibrating) {
                     uncertainSquares = intent.getIntArrayExtra("uncertain_squares") ?: intArrayOf()
                     uncertainDx = intent.getIntExtra("uncertain_dx", 0)
                     uncertainDy = intent.getIntExtra("uncertain_dy", 0)
+                    recognizedPieces = intent.getStringArrayListExtra("recognized_pieces").orEmpty()
+                    recognizedDx = uncertainDx
+                    recognizedDy = uncertainDy
                     showPassive()
                 }
             }
@@ -252,10 +276,12 @@ class OverlayService : Service() {
 
     private fun refreshScanControls() {
         val busy = ReviewCaptureService.isScanBusy()
-        analyzeButton?.apply {
-            isEnabled = !busy && !calibrating
-            text = if (busy) "解析中…" else "局面を解析"
-            contentDescription = "$text。$statusMessage"
+        listOf(analyzeButton to "上向き", analyzeDownButton to "下向き").forEach { (button, direction) ->
+            button?.apply {
+                isEnabled = !busy && !calibrating
+                text = if (busy) "解析中" else "解析"
+                contentDescription = "$direction の駒の手番。$statusMessage"
+            }
         }
         adjustButton?.isEnabled = !busy
     }
@@ -265,6 +291,7 @@ class OverlayService : Service() {
         controls = null
         adjustButton = null
         analyzeButton = null
+        analyzeDownButton = null
     }
 
     private fun controlBackground(primary: Boolean): RippleDrawable {
@@ -326,11 +353,21 @@ class OverlayService : Service() {
                 else showCalibration()
             }
         }
-        analyzeButton = addButton("局面を解析", weight = 2.5f, primary = true) {
+        fun analyze(turn: Side) {
             if (calibrating) setStatus("先に枠調整を完了してください")
             else if (ReviewCaptureService.isScanBusy()) refreshScanControls()
-            else if (ReviewCaptureService.requestScan()) setStatus("盤面を解析しています")
+            else if (ReviewCaptureService.requestScan(turn)) setStatus("盤面を解析しています")
             else setStatus("設定画面で画面共有を開始してください")
+        }
+        analyzeButton = addButton("解析", weight = 1.25f, primary = true) { analyze(Side.BLACK) }.apply {
+            setCompoundDrawablesRelativeWithIntrinsicBounds(PieceDirectionDrawable(false), null, null, null)
+            compoundDrawablePadding = dp(2)
+            textSize = 14f
+        }
+        analyzeDownButton = addButton("解析", weight = 1.25f, primary = true) { analyze(Side.WHITE) }.apply {
+            setCompoundDrawablesRelativeWithIntrinsicBounds(PieceDirectionDrawable(true), null, null, null)
+            compoundDrawablePadding = dp(2)
+            textSize = 14f
         }
         panel.addView(buttons, LinearLayout.LayoutParams(-1, -2))
         val params = WindowManager.LayoutParams(
@@ -353,9 +390,40 @@ class OverlayService : Service() {
         } catch (e: Exception) {
             adjustButton = null
             analyzeButton = null
+            analyzeDownButton = null
             Log.e("ShogiOverlay", "Control panel could not be displayed", e)
             publishStatus("操作パネルの表示に失敗: " + e.message)
         }
+    }
+
+    private inner class PieceDirectionDrawable(private val down: Boolean) : android.graphics.drawable.Drawable() {
+        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        override fun getIntrinsicWidth() = dp(20)
+        override fun getIntrinsicHeight() = dp(24)
+        override fun draw(canvas: android.graphics.Canvas) {
+            val b = bounds
+            canvas.save()
+            canvas.translate(b.left.toFloat(), b.top.toFloat())
+            canvas.scale(b.width() / 20f, b.height() / 24f)
+            if (down) canvas.rotate(180f, 10f, 12f)
+            val shape = android.graphics.Path().apply {
+                moveTo(10f, 1f); lineTo(17f, 5f); lineTo(19f, 23f)
+                lineTo(1f, 23f); lineTo(3f, 5f); close()
+            }
+            paint.color = 0xFFE8C58A.toInt()
+            paint.style = android.graphics.Paint.Style.FILL
+            canvas.drawPath(shape, paint)
+            paint.color = 0xFF302416.toInt()
+            paint.typeface = android.graphics.Typeface.DEFAULT_BOLD
+            paint.textSize = 12f
+            paint.textAlign = android.graphics.Paint.Align.CENTER
+            canvas.drawText("歩", 10f, 17f, paint)
+            canvas.restore()
+        }
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) { paint.colorFilter = colorFilter }
+        @Suppress("DEPRECATION")
+        override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
     }
 
     private fun closeSession() {
@@ -430,6 +498,7 @@ class OverlayService : Service() {
             // overlay every 4.5 seconds causes flicker and can lose the
             // window when Android briefly suspends our background service.
             existing.setCandidates(values)
+            existing.setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             existing.setUncertainSquares(uncertainSquares, uncertainDx, uncertainDy)
             existing.setDiagnostic(diagnostic)
             existing.setCapturingFrame(capturingFrame)
@@ -440,6 +509,7 @@ class OverlayService : Service() {
         clearView()
         val view = CandidateOverlayView(this).apply {
             setCandidates(values)
+            setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             setUncertainSquares(uncertainSquares, uncertainDx, uncertainDy)
             setDiagnostic(diagnostic)
             setCapturingFrame(capturingFrame)
@@ -452,6 +522,7 @@ class OverlayService : Service() {
         calibrating = true
         capturingFrame = false
         clearUncertainSquares()
+        clearRecognizedPieces()
         values = emptyList()
         clearControls()
         clearView()
