@@ -11,7 +11,8 @@ data class BoardRecognition(
     val board: List<Piece?>? = null,
     val offsetX: Int = 0,
     val offsetY: Int = 0,
-    val uncertainSquares: List<Int> = emptyList()
+    val uncertainSquares: List<Int> = emptyList(),
+    val diagnosticBoard: List<Piece?>? = board
 )
 
 /** 81-square offline grayscale CNN; hand recognition and legal/inventory checks remain separate. */
@@ -83,7 +84,8 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
             occupied,
             offsetX = corrected.dx,
             offsetY = corrected.dy,
-            uncertainSquares = corrected.uncertainSquares
+            uncertainSquares = corrected.uncertainSquares,
+            diagnosticBoard = board
         )
         // The Wars tray has a different style and no fixed piece order.
         // Use a restricted set of verified real-image hand glyphs and validate
@@ -97,7 +99,7 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
                 val position = ShogiPosition(board, turn, hands, 1)
                 return BoardRecognition(
                     ReviewStateTracker.format(position),
-                    "ウォーズ：盤上${occupied}枚＋持ち駒${40 - occupied}枚を照合（手番は設定値）",
+                    "ウォーズ：盤上${occupied}枚＋持ち駒${40 - occupied}枚を照合（手番はボタン指定）",
                     occupied, board, corrected.dx, corrected.dy
                 )
             }
@@ -114,7 +116,7 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
                 val position = ShogiPosition(board, turn, hands, 1)
                 return BoardRecognition(
                     ReviewStateTracker.format(position),
-                    "盤上${occupied}枚＋持ち駒${40 - occupied}枚を確認（直接SFEN生成、手番は設定値）",
+                    "盤上${occupied}枚＋持ち駒${40 - occupied}枚を確認（直接SFEN生成、手番はボタン指定）",
                     occupied, board, corrected.dx, corrected.dy
                 )
             }
@@ -135,7 +137,7 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
             ply = 1
         )
         if (!ReviewStateTracker.inventoryIsValid(position))
-            return BoardRecognition(null, "駒種ごとの枚数が不整合です", occupied)
+            return BoardRecognition(null, "駒種ごとの枚数が不整合です", occupied, offsetX = corrected.dx, offsetY = corrected.dy, diagnosticBoard = board)
         val sfen = ReviewStateTracker.format(position)
         return BoardRecognition(
             sfen,
