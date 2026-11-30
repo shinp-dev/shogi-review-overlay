@@ -32,11 +32,11 @@ class ReviewCaptureService : Service() {
         private const val NOTIFICATION_ID = 311
         @Volatile private var running: ReviewCaptureService? = null
         internal fun isScanBusy(): Boolean = running?.busy?.get() == true
-        fun requestScan(): Boolean {
+        fun requestScan(turn: Side): Boolean {
             val service = running ?: return false
             if (service.stopped) return false
             if (!service.busy.compareAndSet(false, true)) return true
-            service.main.post { service.beginCapture() }
+            service.main.post { service.requestedTurn = turn; service.beginCapture() }
             return true
         }
     }
@@ -65,6 +65,7 @@ class ReviewCaptureService : Service() {
     private lateinit var recognizer: ShogiScreenRecognizer
     private lateinit var engine: UsiEngine
     private var frameRetries = 0
+    private var requestedTurn = Side.BLACK
 
     override fun onCreate() {
         super.onCreate()
@@ -262,7 +263,7 @@ class ReviewCaptureService : Service() {
             })
         }
         val prefs = OverlaySettings.preferences(this)
-        val turn = if (prefs.getBoolean("black_to_move", true)) Side.BLACK else Side.WHITE
+        val turn = requestedTurn
         val state = try {
             recognizer.recognize(bitmap, geometry, turn)
         } catch (error: Exception) {
@@ -279,18 +280,18 @@ class ReviewCaptureService : Service() {
         // and move number). If replay jumped several moves, Quest's verified
         // holding trays can re-establish a complete position from that frame.
         val direct = state.sfen?.let { Sfen.parse(it) }
-        val position = inferred ?: direct
-        if (position == null) {
-            // The displayed candidates are cleared; a return to the previous
-            // good board must not be skipped as an already displayed result.
-            sendOverlay(Intent(this, OverlayService::class.java).apply {
+        // Screen-up pieces are BLACK in the recognition coordinate system.
+        // User selection is authoritative; history is used only to recover hands.
+        val position = (direct ?: inferred)?.copy(turn = turn)
+        // Publish recognized glyphs even if inventory or engine validation fails.
+        sendOverlay(Intent(this, OverlayService::class.java).apply {
                 action = OverlayService.ACTION_CLEAR
                 putExtra("uncertain_squares", state.uncertainSquares.toIntArray())
                 putExtra("uncertain_dx", state.offsetX)
                 putExtra("uncertain_dy", state.offsetY)
+                putStringArrayListExtra("recognized_pieces", ArrayList(state.diagnosticBoard.orEmpty().map { it?.let { p -> recognitionLabel(p) } ?: "" }))
             })
-            return
-        }
+        if (position == null) return
         val sfen = ReviewStateTracker.format(position)
         try {
             val values = engine.analyze(
@@ -312,11 +313,21 @@ class ReviewCaptureService : Service() {
             prefs.edit().putString("last_auto_sfen", sfen).apply()
             saveStatus("認識・探索成功: " + values.joinToString { it.label })
         } catch (error: Exception) {
-            sendOverlay(Intent(this, OverlayService::class.java).apply {
-                action = OverlayService.ACTION_CLEAR
-            })
             saveStatus("エンジン解析失敗: " + error.message)
         }
+    }
+
+    private fun recognitionLabel(piece: Piece): String {
+        val glyph = if (!piece.promoted) piece.type.kanji else when (piece.type) {
+            PieceType.PAWN -> "と"
+            PieceType.LANCE -> "杏"
+            PieceType.KNIGHT -> "圭"
+            PieceType.SILVER -> "全"
+            PieceType.BISHOP -> "馬"
+            PieceType.ROOK -> "龍"
+            else -> piece.type.kanji
+        }
+        return (if (piece.side == Side.BLACK) "↑" else "↓") + glyph
     }
 
     private fun saveStatus(text: String) {
