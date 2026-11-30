@@ -28,6 +28,36 @@ class CandidateOverlayView(context: Context) : View(context) {
         uncertainDy = dy
         invalidate()
     }
+    private var recognizedPieces: List<String> = emptyList()
+    private var recognizedDx = 0
+    private var recognizedDy = 0
+    fun setRecognizedPieces(labels: List<String>, dx: Int, dy: Int) {
+        recognizedPieces = labels.take(81)
+        recognizedDx = dx
+        recognizedDy = dy
+        invalidate()
+    }
+
+    private fun drawRecognizedPieces(canvas: Canvas) {
+        val board = OverlaySettings.board(context).pixels(width, height).apply {
+            offset(recognizedDx.toFloat(), recognizedDy.toFloat())
+        }
+        val cw = board.width() / 9f
+        val ch = board.height() / 9f
+        paint.style = Paint.Style.FILL
+        paint.typeface = Typeface.DEFAULT_BOLD
+        paint.textSize = min(dp(10f), min(cw, ch) * .24f)
+        for ((index, glyph) in recognizedPieces.withIndex()) {
+            if (glyph.isEmpty()) continue
+            val x = board.left + (index % 9) * cw + dp(2f)
+            val y = board.top + (index / 9 + 1) * ch - dp(2f)
+            paint.color = 0xE51F2630.toInt()
+            canvas.drawRoundRect(x, y - paint.textSize - dp(2f), x + paint.measureText(glyph) + dp(3f), y + dp(1f), dp(2f), dp(2f), paint)
+            paint.color = if (glyph.startsWith("↑")) Color.WHITE else 0xFFFFD080.toInt()
+            canvas.drawText(glyph, x + dp(1f), y - dp(1f), paint)
+        }
+    }
+
     private var diagnostic = false
     private var capturingFrame = false
 
@@ -249,7 +279,10 @@ class CandidateOverlayView(context: Context) : View(context) {
         }
         drawBoardFrame(canvas, board)
         // Never let diagnostic ink contaminate the next captured frame.
-        if (!capturingFrame) drawUncertainSquares(canvas)
+        if (!capturingFrame) {
+            drawUncertainSquares(canvas)
+            drawRecognizedPieces(canvas)
+        }
         if (diagnostic && !capturingFrame) {
             // Diagnostic mode separates WindowManager visibility from board
             // recognition. This banner must appear even with zero moves.
