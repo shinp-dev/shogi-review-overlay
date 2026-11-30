@@ -276,13 +276,12 @@ class ReviewCaptureService : Service() {
         saveStatus(state.message)
         val inferred = if (state.board != null && lastState != null)
             ReviewStateTracker.resolve(requireNotNull(lastState), state.board) else null
-        // Prefer unique one-step tracking (it preserves the true next mover
-        // and move number). If replay jumped several moves, Quest's verified
-        // holding trays can re-establish a complete position from that frame.
+        // Prefer verified current-frame hands; fall back to a unique legal
+        // transition only when its next mover agrees with the selected turn.
         val direct = state.sfen?.let { Sfen.parse(it) }
         // Screen-up pieces are BLACK in the recognition coordinate system.
         // User selection is authoritative; history is used only to recover hands.
-        val position = (direct ?: inferred)?.copy(turn = turn)
+        val position = (direct ?: inferred?.takeIf { it.turn == turn || lastState?.board == state.board })?.copy(turn = turn)
         // Publish recognized glyphs even if inventory or engine validation fails.
         sendOverlay(Intent(this, OverlayService::class.java).apply {
                 action = OverlayService.ACTION_CLEAR
@@ -291,7 +290,10 @@ class ReviewCaptureService : Service() {
                 putExtra("uncertain_dy", state.offsetY)
                 putStringArrayListExtra("recognized_pieces", ArrayList(state.diagnosticBoard.orEmpty().map { it?.let { p -> recognitionLabel(p) } ?: "" }))
             })
-        if (position == null) return
+        if (position == null) {
+            saveStatus(state.message + "。手番・持ち駒を確定できません")
+            return
+        }
         val sfen = ReviewStateTracker.format(position)
         try {
             val values = engine.analyze(
