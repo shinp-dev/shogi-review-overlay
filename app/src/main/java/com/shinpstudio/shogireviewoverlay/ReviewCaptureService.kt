@@ -193,7 +193,12 @@ class ReviewCaptureService : Service() {
             val bitmap = Bitmap.createBitmap(raw, 0, 0, image.width, image.height)
             if (bitmap !== raw) raw.recycle()
             work.execute {
-                try { scan(bitmap, geometry, target) } finally {
+                try {
+                    scan(bitmap, geometry, target)
+                } catch (error: Exception) {
+                    Log.e("ShogiOverlay", "Review scan failed", error)
+                    saveStatus("局面解析に失敗: " + (error.message ?: error.javaClass.simpleName))
+                } finally {
                     bitmap.recycle()
                     finishScan()
                 }
@@ -292,6 +297,18 @@ class ReviewCaptureService : Service() {
             })
         if (position == null) {
             saveStatus(state.message + "。手番・持ち駒を確定できません")
+            return
+        }
+        // A selected mover cannot legally leave the other king in check.
+        if (ShogiRules.isInCheck(position, turn.opposite)) {
+            saveStatus("手番が逆です。反対側の解析ボタンを選んでください")
+            return
+        }
+        // Terminal review positions have no candidate arrows by definition.
+        if (ShogiRules.legalMoves(position).isEmpty()) {
+            lastState = position
+            val reason = if (ShogiRules.isInCheck(position, turn)) "詰み" else "終局"
+            saveStatus("合法手なし（$reason）")
             return
         }
         val sfen = ReviewStateTracker.format(position)
