@@ -422,7 +422,8 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = dp(18)
+            // Lift the controls by one panel height (44dp buttons + 10dp padding).
+            y = dp(18 + 54)
             width = (resources.displayMetrics.widthPixels - dp(24)).coerceAtLeast(dp(160))
             alpha = 0.9f
         }
