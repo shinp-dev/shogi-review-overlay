@@ -28,6 +28,46 @@ class CandidateOverlayView(context: Context) : View(context) {
         uncertainDy = dy
         invalidate()
     }
+    private var handCrops: List<HandCropBox> = emptyList()
+    fun setHandCrops(boxes: List<HandCropBox>) {
+        handCrops = boxes
+        invalidate()
+    }
+
+    private fun drawHandCrops(canvas: Canvas) {
+        if (handCrops.isEmpty()) return
+        val location = IntArray(2)
+        getLocationOnScreen(location)
+        // Capture pixels use full-display origin. Subtract the view's screen
+        // origin rather than adding the board's correction a second time.
+        canvas.save()
+        canvas.translate(-location[0].toFloat(), -location[1].toFloat())
+        for (box in handCrops.sortedBy { when (it.kind) { "tray" -> 0; "slot" -> 1; "piece" -> 2; "badge" -> 3; else -> 4 } }) {
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = dp(if (box.kind == "tray") 2f else if (box.kind == "digit") 1.7f else 1f)
+            paint.color = when (box.kind) {
+                "badge", "digit" -> 0xFFFFD740.toInt()
+                "slot" -> 0xB040E080.toInt()
+                else -> 0xFF40E080.toInt()
+            }
+            canvas.drawRect(box.left.toFloat(), box.top.toFloat(), box.right.toFloat(), box.bottom.toFloat(), paint)
+        }
+        for (box in handCrops) {
+            if (box.label.isEmpty()) continue
+            paint.style = Paint.Style.FILL
+            paint.typeface = Typeface.DEFAULT_BOLD
+            paint.textSize = dp(9f)
+            val x = box.left.toFloat()
+            val y = if (box.kind == "badge") box.top + paint.textSize else box.bottom.toFloat()
+            paint.color = 0xE51F2630.toInt()
+            canvas.drawRect(x, y - paint.textSize, x + paint.measureText(box.label) + dp(2f), y + dp(2f), paint)
+            paint.color = if (box.kind == "badge") 0xFFFFD740.toInt() else Color.WHITE
+            canvas.drawText(box.label, x + dp(1f), y, paint)
+        }
+        canvas.restore()
+        paint.style = Paint.Style.FILL
+    }
+
     private var recognizedPieces: List<String> = emptyList()
     private var recognizedDx = 0
     private var recognizedDy = 0
@@ -282,6 +322,7 @@ class CandidateOverlayView(context: Context) : View(context) {
         if (!capturingFrame) {
             drawUncertainSquares(canvas)
             drawRecognizedPieces(canvas)
+            drawHandCrops(canvas)
         }
         if (diagnostic && !capturingFrame) {
             // Diagnostic mode separates WindowManager visibility from board

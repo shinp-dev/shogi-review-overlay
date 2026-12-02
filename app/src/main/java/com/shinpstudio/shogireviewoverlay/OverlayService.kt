@@ -103,6 +103,7 @@ class OverlayService : Service() {
     private var analyzeButton: Button? = null
     private var analyzeDownButton: Button? = null
     private var recognizedPieces: List<String> = emptyList()
+    private var handCrops: List<HandCropBox> = emptyList()
     private var recognizedDx = 0
     private var recognizedDy = 0
     private var statusMessage = "枠を合わせ、解析ボタンを押してください"
@@ -172,6 +173,7 @@ class OverlayService : Service() {
 
     private fun clearRecognizedPieces() {
         recognizedPieces = emptyList()
+        handCrops = emptyList()
         recognizedDx = 0
         recognizedDy = 0
     }
@@ -199,6 +201,7 @@ class OverlayService : Service() {
                     setCapturingFrame(true)
                     setCandidates(values)
                     setRecognizedPieces(recognizedPieces, 0, 0)
+                    setHandCrops(handCrops)
                     setUncertainSquares(uncertainSquares, 0, 0)
                 }
                 // Avoid reading the control panel as holding pieces. The
@@ -237,6 +240,7 @@ class OverlayService : Service() {
                     uncertainDx = intent.getIntExtra("uncertain_dx", 0)
                     uncertainDy = intent.getIntExtra("uncertain_dy", 0)
                     recognizedPieces = intent.getStringArrayListExtra("recognized_pieces").orEmpty()
+                    handCrops = intent.getStringArrayListExtra("hand_crops").orEmpty().mapNotNull { HandCropBox.decode(it) }
                     recognizedDx = uncertainDx
                     recognizedDy = uncertainDy
                     showPassive()
@@ -548,6 +552,7 @@ class OverlayService : Service() {
             // window when Android briefly suspends our background service.
             existing.setCandidates(displayedCandidates())
             existing.setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
+            existing.setHandCrops(handCrops)
             existing.setUncertainSquares(uncertainSquares, uncertainDx, uncertainDy)
             existing.setDiagnostic(diagnostic)
             existing.setCapturingFrame(capturingFrame)
@@ -559,6 +564,7 @@ class OverlayService : Service() {
         val view = CandidateOverlayView(this).apply {
             setCandidates(displayedCandidates())
             setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
+            setHandCrops(handCrops)
             setUncertainSquares(uncertainSquares, uncertainDx, uncertainDy)
             setDiagnostic(diagnostic)
             setCapturingFrame(capturingFrame)

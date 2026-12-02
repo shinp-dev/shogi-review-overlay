@@ -293,6 +293,7 @@ class ReviewCaptureService : Service() {
                 putExtra("uncertain_squares", state.uncertainSquares.toIntArray())
                 putExtra("uncertain_dx", state.offsetX)
                 putExtra("uncertain_dy", state.offsetY)
+                putStringArrayListExtra("hand_crops", ArrayList(state.handCrops.map { it.encode() }))
                 putStringArrayListExtra("recognized_pieces", ArrayList(state.diagnosticBoard.orEmpty().map { it?.let { p -> recognitionLabel(p) } ?: "" }))
             })
         if (position == null) {

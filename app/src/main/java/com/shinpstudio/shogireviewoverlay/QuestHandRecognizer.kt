@@ -225,7 +225,7 @@ internal class QuestHandRecognizer(iconText: String, digitText: String) {
 
     private fun count(
         pixels: IntArray, w: Int, h: Int, icon: Icon, side: Side,
-        cellW: Float, cellH: Float
+        cellW: Float, cellH: Float, trace: HandCropTrace? = null
     ): Int? {
         val left = if (side == Side.WHITE) icon.left - .42f * cellW
                    else icon.right - .25f * cellW
@@ -239,12 +239,15 @@ internal class QuestHandRecognizer(iconText: String, digitText: String) {
         val x1 = right.roundToInt().coerceIn(0, w)
         val y0 = top.roundToInt().coerceIn(0, h)
         val y1 = bottom.roundToInt().coerceIn(0, h)
-        return readRedBadgeInRegion(pixels, w, h, x0, x1, y0, y1)
+        val result = readRedBadgeInRegion(pixels, w, h, x0, x1, y0, y1, trace)
+        trace?.add(x0, y0, x1, y1, "badge", result?.toString() ?: "?")
+        return result
     }
 
     /** The same color/shape parsing used for the real screenshot test fixtures. */
     internal fun readRedBadgeInRegion(
-        pixels: IntArray, w: Int, h: Int, x0: Int, x1: Int, y0: Int, y1: Int
+        pixels: IntArray, w: Int, h: Int, x0: Int, x1: Int, y0: Int, y1: Int,
+        trace: HandCropTrace? = null
     ): Int? {
         if (x0 < 0 || y0 < 0 || x1 > w || y1 > h ||
             x1 <= x0 || y1 <= y0 || pixels.size < w * h) return null
@@ -272,6 +275,7 @@ internal class QuestHandRecognizer(iconText: String, digitText: String) {
             }
             if (finish - start < 4 || inkCount < 24) continue
             if (detected.length >= 2) return null
+            trace?.add(x0 + start, minY, x0 + finish, maxY + 1, "digit")
             val srcW = finish - start
             val srcH = maxY - minY + 1
             val bits = BooleanArray(16 * 24)
@@ -346,7 +350,7 @@ internal class QuestHandRecognizer(iconText: String, digitText: String) {
     fun recognize(
         pixels: IntArray, width: Int, height: Int,
         boardLeft: Float, boardTop: Float, boardWidth: Float, boardHeight: Float,
-        board: List<Piece?>
+        board: List<Piece?>, trace: HandCropTrace? = null
     ): Map<Side, Map<PieceType, Int>>? {
         if (pixels.size < width * height || board.size != 81 || width <= 0 || height <= 0)
             return null
@@ -363,12 +367,14 @@ internal class QuestHandRecognizer(iconText: String, digitText: String) {
         // The full standard inventory is still mandatory below.
         for (side in listOf(Side.WHITE, Side.BLACK)) {
             val first = if (side == Side.WHITE) 2 else 0
+            val slots = order.indices.map { slot(boardLeft, boardTop, boardWidth, boardHeight, side, first + it) }
+            trace?.tray(slots.map { HandCropBox(it.x, it.y, it.x + it.w, it.y + it.h, "slot") })
             for ((index, type) in order.withIndex()) {
-                val icon = goldRect(pixels, width, height,
-                    slot(boardLeft, boardTop, boardWidth, boardHeight, side, first + index))
-                    ?: continue
-                observed.getValue(side)[type] =
-                    count(pixels, width, height, icon, side, cellW, cellH)
+                val icon = goldRect(pixels, width, height, slots[index]) ?: continue
+                val amount = count(pixels, width, height, icon, side, cellW, cellH, trace)
+                trace?.add(icon.left, icon.top, icon.right, icon.bottom + 1, "piece",
+                    type.kanji + "×" + (amount?.toString() ?: "?"))
+                observed.getValue(side)[type] = amount
             }
         }
         return reconcileCounts(board, observed.mapValues { it.value.toMap() })

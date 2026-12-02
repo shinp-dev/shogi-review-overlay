@@ -194,28 +194,46 @@ internal class WarsHandRecognizer(iconsText: String, digitsText: String) {
 
     private fun locate(
         pixels: IntArray, width: Int, height: Int, left: Float, top: Float,
-        boardW: Float, boardH: Float, side: Side
+        boardW: Float, boardH: Float, side: Side, trace: HandCropTrace? = null
     ): List<Candidate>? {
         val selected = ArrayList<Candidate>()
-        for (index in 0..6) {
-            val rect = orangeRect(pixels, width, height,
-                slot(left, top, boardW, boardH, side, index)) ?: continue
+        var invalid = false
+        val slots = (0..6).map { slot(left, top, boardW, boardH, side, it) }
+        trace?.tray(slots.map { HandCropBox(it.x, it.y, it.x + it.w, it.y + it.h, "slot") })
+        for (expected in slots) {
+            val rect = orangeRect(pixels, width, height, expected) ?: continue
             val signature = sample(pixels, width, height, rect)
             val found = match(signature, icons) {
                 if (side == Side.WHITE) it.isLowerCase() else it.isUpperCase()
-            } ?: return null
+            }
             // An occupied slot must have a verified piece glyph. Never treat a
             // mismatched orange panel as an empty position.
-            if (signature.ink < 90 || signature.ink > 600 ||
-                found.score < .84 || found.margin < .075) return null
+            val accepted = found != null && signature.ink in 90..600 &&
+                found.score >= .84 && found.margin >= .075
+            trace?.add(
+                (rect.x + .13f * rect.w).roundToInt(), (rect.y + .17f * rect.h).roundToInt(),
+                (rect.x + .87f * rect.w).roundToInt() + 1, (rect.y + .77f * rect.h).roundToInt() + 1,
+                "piece", if (found == null) "?" else
+                    PieceType.fromSfen(found.code).kanji + " " + (found.score * 100).roundToInt() + "%" + if (accepted) "" else "?"
+            )
+            if (!accepted || found == null) {
+                invalid = true
+                if (trace != null) badgeCount(pixels, width, height, rect, side, trace)
+                continue
+            }
             selected += Candidate(found.code, rect, found.score)
+        }
+        if (invalid) {
+            if (trace != null) for (piece in selected)
+                badgeCount(pixels, width, height, piece.rect, side, trace)
+            return null
         }
         return selected.sortedBy { it.rect.x }
     }
 
     private fun badgeCount(
-        pixels: IntArray, width: Int, height: Int, rect: Rect, side: Side
-    ): Int? = readBadgeForIcon(pixels, width, height, rect.x, rect.y, rect.w, rect.h, side)
+        pixels: IntArray, width: Int, height: Int, rect: Rect, side: Side, trace: HandCropTrace? = null
+    ): Int? = readBadgeForIcon(pixels, width, height, rect.x, rect.y, rect.w, rect.h, side, trace)
 
     /** Both trays use the same upright yellow glyphs and numeric templates.
      * Only the vertical search window is different. Never rotate the digits.
@@ -223,14 +241,16 @@ internal class WarsHandRecognizer(iconsText: String, digitsText: String) {
      */
     internal fun readBadgeForIcon(
         pixels: IntArray, width: Int, height: Int,
-        x: Int, y: Int, w: Int, h: Int, side: Side
+        x: Int, y: Int, w: Int, h: Int, side: Side, trace: HandCropTrace? = null
     ): Int? {
         if (w <= 0 || h <= 0) return null
         val x0 = (x + .43f * w).roundToInt()
         val x1 = (x + 1.32f * w).roundToInt()
         val y0 = (y + (if (side == Side.WHITE) .33f else -.30f) * h).roundToInt()
         val y1 = (y + (if (side == Side.WHITE) 1.20f else .33f) * h).roundToInt()
-        return readBadgeInRegion(pixels, width, height, x0, x1, y0, y1)
+        val result = readBadgeInRegion(pixels, width, height, x0, x1, y0, y1, trace)
+        trace?.add(x0, y0, x1, y1, "badge", result?.toString() ?: "?")
+        return result
     }
 
     /**
@@ -239,7 +259,7 @@ internal class WarsHandRecognizer(iconsText: String, digitsText: String) {
      */
     internal fun readBadgeInRegion(
         pixels: IntArray, width: Int, height: Int,
-        x0: Int, x1: Int, y0: Int, y1: Int
+        x0: Int, x1: Int, y0: Int, y1: Int, trace: HandCropTrace? = null
     ): Int? {
         if (width <= 0 || height <= 0 || x0 < 0 || y0 < 0 ||
             x1 <= x0 || y1 <= y0 || x1 > width || y1 > height ||
@@ -301,6 +321,7 @@ internal class WarsHandRecognizer(iconsText: String, digitsText: String) {
         val top = combined.minOf { it / regionW }
         val bottom = combined.maxOf { it / regionW }
         if (right - left < 7 || bottom - top < 14) return null
+        trace?.add(x0 + left, y0 + top, x0 + right + 1, y0 + bottom + 1, "digit")
         val aspect = (right - left + 1).toDouble() / (bottom - top + 1)
         val twoDigits = aspect > .95
         if (aspect > 1.9 || (selected.size > 1 && !twoDigits)) return null
@@ -379,7 +400,7 @@ internal class WarsHandRecognizer(iconsText: String, digitsText: String) {
     fun recognize(
         pixels: IntArray, width: Int, height: Int,
         boardLeft: Float, boardTop: Float, boardWidth: Float, boardHeight: Float,
-        board: List<Piece?>
+        board: List<Piece?>, trace: HandCropTrace? = null
     ): Map<Side, Map<PieceType, Int>>? {
         if (width <= 0 || height <= 0 || pixels.size < width * height || board.size != 81)
             return null
@@ -387,17 +408,19 @@ internal class WarsHandRecognizer(iconsText: String, digitsText: String) {
             Side.WHITE to mutableMapOf<PieceType, Int?>(),
             Side.BLACK to mutableMapOf<PieceType, Int?>()
         )
+        var invalid = false
         for (side in listOf(Side.WHITE, Side.BLACK)) {
             val found = locate(pixels, width, height, boardLeft, boardTop,
-                boardWidth, boardHeight, side) ?: return null
+                boardWidth, boardHeight, side, trace)
+            if (found == null) { invalid = true; continue }
             for (piece in found) {
                 val type = PieceType.fromSfen(piece.code)
-                val count = badgeCount(pixels, width, height, piece.rect, side)
+                val count = badgeCount(pixels, width, height, piece.rect, side, trace)
                 // The UI renders one icon per held type, with a number if >1.
-                if (type in observed.getValue(side)) return null
+                if (type in observed.getValue(side)) { invalid = true; continue }
                 observed.getValue(side)[type] = count
             }
         }
-        return reconcile(board, observed)
+        return if (invalid) null else reconcile(board, observed)
     }
 }
