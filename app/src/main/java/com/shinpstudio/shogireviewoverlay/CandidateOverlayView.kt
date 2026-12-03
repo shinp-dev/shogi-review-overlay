@@ -317,7 +317,12 @@ class CandidateOverlayView(context: Context) : View(context) {
             candidates.forEachIndexed { i, entry -> drawCandidate(canvas, board, i, entry) }
             drawPanel(canvas, board)
         }
-        drawBoardFrame(canvas, board)
+        // DNN uses the full pixels, including tray boundaries: hide all ink during capture.
+        if (!capturingFrame || !OverlaySettings.useV8(context)) drawBoardFrame(canvas, board)
+        if (!capturingFrame && OverlaySettings.useV8(context)) {
+            drawBoardFrame(canvas, OverlaySettings.handFrame(context, true).pixels(width,height))
+            drawBoardFrame(canvas, OverlaySettings.handFrame(context, false).pixels(width,height))
+        }
         // Never let diagnostic ink contaminate the next captured frame.
         if (!capturingFrame) {
             drawUncertainSquares(canvas)

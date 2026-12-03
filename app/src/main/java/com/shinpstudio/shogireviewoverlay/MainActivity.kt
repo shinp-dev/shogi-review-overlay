@@ -206,6 +206,8 @@ class MainActivity : Activity() {
         }
         switch("移動矢印を表示", "arrows", true)
         switch("候補一覧を表示", "panel", true)
+        switch("新DNN認識（試験版・OFFで従来方式）", "recognition_v8", true)
+        content.addView(text("新DNNでは枠調整で盤面・上持ち駒・下持ち駒を個別に調整してください。実画面で認識できない場合は従来方式へ戻せます。",13f))
 
         val manualBody = expandable("SFEN手動解析")
         destination = manualBody

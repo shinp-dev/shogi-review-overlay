@@ -186,6 +186,7 @@ class ReviewCaptureService : Service() {
                 return
             }
             val target = OverlaySettings.target(this)
+            val handFrames = OverlayService.captureHands(image.width, image.height)
             val p = image.planes[0]
             val rowPixels = p.rowStride / p.pixelStride
             val raw = Bitmap.createBitmap(rowPixels, image.height, Bitmap.Config.ARGB_8888)
@@ -194,7 +195,7 @@ class ReviewCaptureService : Service() {
             if (bitmap !== raw) raw.recycle()
             work.execute {
                 try {
-                    scan(bitmap, geometry, target)
+                    scan(bitmap, geometry, target, handFrames)
                 } catch (error: Exception) {
                     Log.e("ShogiOverlay", "Review scan failed", error)
                     saveStatus("局面解析に失敗: " + (error.message ?: error.javaClass.simpleName))
@@ -253,7 +254,7 @@ class ReviewCaptureService : Service() {
         finishOverlayCapture()
     }
 
-    private fun scan(bitmap: Bitmap, geometry: BoardRect, capturedTarget: ReviewTarget) {
+    private fun scan(bitmap: Bitmap, geometry: BoardRect, capturedTarget: ReviewTarget, handFrames: Pair<BoardRect,BoardRect>?) {
         if (stopped || OverlayService.isCalibrating() ||
             OverlaySettings.target(this) != capturedTarget) return
         val selected = OverlaySettings.target(this)
@@ -270,7 +271,7 @@ class ReviewCaptureService : Service() {
         val prefs = OverlaySettings.preferences(this)
         val turn = requestedTurn
         val state = try {
-            recognizer.recognize(bitmap, geometry, turn)
+            recognizer.recognize(bitmap, geometry, turn, handFrames = handFrames)
         } catch (error: Exception) {
             BoardRecognition(null, "画像認識に失敗: " + error.message, 0)
         }

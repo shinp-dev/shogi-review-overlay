@@ -40,7 +40,18 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
             .bufferedReader().use { it.readText() }
     )
 
-    fun recognize(frame: Bitmap, geometry: BoardRect, turn: Side, diagnostic: Boolean = false): BoardRecognition {
+    private var v8: V8Recognition? = null
+    fun recognize(frame: Bitmap, geometry: BoardRect, turn: Side, diagnostic: Boolean = false,
+                  handFrames: Pair<BoardRect,BoardRect>? = null): BoardRecognition {
+        if (OverlaySettings.useV8(context) && !diagnostic) {
+            val frames = handFrames ?: return BoardRecognition(null,"上下の持ち駒枠を調整してください",0)
+            return try {
+                val model = v8 ?: V8Recognition(context).also { v8 = it }
+                model.recognize(frame, geometry, frames.first, frames.second, turn)
+            } catch (error: Exception) {
+                BoardRecognition(null,"DNN v8 初期化失敗: ${error.message}（設定で従来方式に戻せます）",0)
+            }
+        }
         if (diagnostic) java.io.File(context.cacheDir, "shogi-cnn-probe.txt").delete()
         val r = geometry.pixels(frame.width, frame.height)
         if (r.left < 0 || r.top < 0 || r.right > frame.width || r.bottom > frame.height ||
@@ -151,5 +162,5 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
         )
     }
 
-    override fun close() { clearCache(); pixelsBuffer = IntArray(0) }
+    override fun close() { v8?.close(); v8 = null; clearCache(); pixelsBuffer = IntArray(0) }
 }

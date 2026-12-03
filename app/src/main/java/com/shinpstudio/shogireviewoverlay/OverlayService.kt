@@ -70,6 +70,17 @@ class OverlayService : Service() {
             return geometry
         }
 
+        internal fun captureHands(screenWidth: Int, screenHeight: Int): Pair<BoardRect,BoardRect>? {
+            check(Looper.myLooper() == Looper.getMainLooper())
+            val owner=running ?: return null
+            if (owner.closing || owner.calibrating) return null
+            val view=owner.overlayView as? CandidateOverlayView ?: return null
+            if (!view.isAttachedToWindow || view.width<=0 || view.height<=0) return null
+            val xy=IntArray(2);view.getLocationOnScreen(xy)
+            fun geometry(upper:Boolean)=BoardRect.fromViewport(OverlaySettings.handFrame(owner,upper),xy[0],xy[1],view.width,view.height,screenWidth,screenHeight)
+            return geometry(true) to geometry(false)
+        }
+
         // Capture callbacks may only update an existing overlay. They must
         // never start a stopped service or recreate a window after Exit.
         fun deliver(intent: Intent, expectedEpoch: Long = epoch) {
