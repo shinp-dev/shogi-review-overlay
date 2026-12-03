@@ -10,11 +10,15 @@ import java.nio.FloatBuffer
 import kotlin.math.*
 
 /** v8 experimental models; screen-up is BLACK, matching the existing overlay. */
-internal class V8Recognition(context: Context) : AutoCloseable {
+internal class V8Recognition(context: Context, target: ReviewTarget) : AutoCloseable {
     private val env = OrtEnvironment.getEnvironment()
     private val models = mutableListOf<OrtSession>()
+    private val modelDirectory = when (target) {
+        ReviewTarget.SHOGI_QUEST -> "shogi_v8/quest"
+        ReviewTarget.SHOGI_WARS -> "shogi_v8"
+    }
     private fun model(name: String): OrtSession {
-        val bytes = contextAssets.open("shogi_v8/$name.onnx").use { it.readBytes() }
+        val bytes = contextAssets.open("$modelDirectory/$name.onnx").use { it.readBytes() }
         return OrtSession.SessionOptions().use { options ->
             options.setIntraOpNumThreads(1)
             options.setInterOpNumThreads(1)
