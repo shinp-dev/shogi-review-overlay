@@ -82,6 +82,26 @@ object OverlaySettings {
             p.getFloat(key(t, "board_height"), default.height)
         )
     }
+    fun useV8(context: Context): Boolean = preferences(context).getBoolean("recognition_v8", true)
+
+    fun handFrame(context: Context, upper: Boolean): BoardRect {
+        val p = preferences(context)
+        val t = target(context)
+        val prefix = if (upper) "hand_upper_" else "hand_lower_"
+        val board = board(context)
+        val room = if (upper) board.top else 1f - board.top - board.height
+        val h = (board.height * .18f).coerceAtMost(room.coerceAtLeast(.015f))
+        val default = BoardRect(board.left, if (upper) (board.top-h).coerceAtLeast(0f) else (board.top+board.height).coerceAtMost(1f-h), board.width, h)
+        return BoardRect(p.getFloat(key(t,prefix+"left"),default.left),p.getFloat(key(t,prefix+"top"),default.top),p.getFloat(key(t,prefix+"width"),default.width),p.getFloat(key(t,prefix+"height"),default.height))
+    }
+    fun saveHandFrames(context: Context, upper: BoardRect, lower: BoardRect) {
+        val t=target(context); val edit=preferences(context).edit()
+        for ((name,box) in listOf("hand_upper_" to upper,"hand_lower_" to lower)) {
+            edit.putFloat(key(t,name+"left"),box.left).putFloat(key(t,name+"top"),box.top)
+                .putFloat(key(t,name+"width"),box.width).putFloat(key(t,name+"height"),box.height)
+        }
+        edit.apply()
+    }
     fun saveBoard(context: Context, board: BoardRect) {
         val t = target(context)
         preferences(context).edit()
