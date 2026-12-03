@@ -30,6 +30,8 @@ class ReviewCaptureService : Service() {
         const val EXTRA_DATA = "projection_data"
         private const val CHANNEL = "shogi_capture"
         private const val NOTIFICATION_ID = 311
+        private const val OVERLAY_REDRAW_MS = 150L
+        private const val FRAME_TIMEOUT_MS = 950L
         @Volatile private var running: ReviewCaptureService? = null
         internal fun isScanBusy(): Boolean = running?.busy?.get() == true
         fun requestScan(turn: Side): Boolean {
@@ -59,12 +61,18 @@ class ReviewCaptureService : Service() {
             action = ACTION_SCAN_STATE
         })
     }
-    private val pendingFrame = Runnable { grabFrame() }
+    // The delay, listener, timeout, and cleanup all run on the main thread.
+    private var pendingCapture: CaptureRequest? = null
+    private inner class CaptureRequest {
+        val start = Runnable { attachCapture(this) }
+        val timeout = Runnable { grabFrame(this, timedOut = true) }
+        var attachedAt = 0L
+    }
+
     private var activeTarget: ReviewTarget? = null
     private var lastState: ShogiPosition? = null
     private lateinit var recognizer: ShogiScreenRecognizer
     private lateinit var engine: UsiEngine
-    private var frameRetries = 0
     private var requestedTurn = Side.BLACK
 
     override fun onCreate() {
@@ -159,24 +167,23 @@ class ReviewCaptureService : Service() {
         }
     }
 
-    private fun grabFrame() {
+    private fun grabFrame(request: CaptureRequest, timedOut: Boolean = false) {
+        if (pendingCapture !== request) return
         if (stopped || OverlayService.isCalibrating()) {
-            endCapture()
+            endCapture(request)
             finishScan()
             return
         }
         val image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
         if (image == null) {
-            if (frameRetries++ < 4) {
-                main.postDelayed(pendingFrame, 150)
-                return
-            }
-            endCapture()
+            if (!timedOut) return
+            endCapture(request)
             finishScan()
             saveStatus("画面を取得できません。解析を押し直してください")
             return
         }
         try {
+            Log.d("ShogiOverlay", "Capture frame ready ${SystemClock.elapsedRealtime() - request.attachedAt} ms after attaching surface")
             // The on-screen green rectangle is relative to its overlay View.
             // Resolve it to the full-display capture frame before leaving main.
             val geometry = OverlayService.captureBoard(image.width, image.height)
@@ -209,7 +216,7 @@ class ReviewCaptureService : Service() {
             saveStatus("画面の読み取りに失敗: " + exception.message)
         } finally {
             image.close()
-            endCapture()
+            endCapture(request)
         }
     }
 
@@ -219,37 +226,48 @@ class ReviewCaptureService : Service() {
             finishScan()
             return
         }
+        val request = CaptureRequest()
+        pendingCapture = request
         try {
-            // Drop stale frames before attaching the surface for this request.
-            reader.acquireLatestImage()?.close()
             sendOverlay(Intent(this, OverlayService::class.java).apply {
                 action = OverlayService.ACTION_PREPARE_CAPTURE
             })
-            frameRetries = 0
             // Allow the overlay to redraw before the display starts producing frames.
-            main.postDelayed({
-                if (stopped || OverlayService.isCalibrating()) {
-                    endCapture()
-                    finishScan()
-                } else {
-                    try {
-                        virtualDisplay?.surface = reader.surface
-                        main.postDelayed(pendingFrame, 350)
-                    } catch (error: Exception) {
-                        endCapture()
-                        finishScan()
-                        saveStatus("画面取得開始に失敗: " + error.message)
-                    }
-                }
-            }, 150)
+            main.postDelayed(request.start, OVERLAY_REDRAW_MS)
         } catch (error: Exception) {
-            endCapture()
+            endCapture(request)
             finishScan()
             saveStatus("画面取得準備に失敗: " + error.message)
         }
     }
 
-    private fun endCapture() {
+    private fun attachCapture(request: CaptureRequest) {
+        if (pendingCapture !== request) return
+        if (stopped || OverlayService.isCalibrating()) {
+            endCapture(request)
+            finishScan()
+            return
+        }
+        try {
+            // Drain the old queue while the display surface is still detached.
+            reader.acquireLatestImage()?.close()
+            reader.setOnImageAvailableListener({ grabFrame(request) }, main)
+            request.attachedAt = SystemClock.elapsedRealtime()
+            checkNotNull(virtualDisplay).surface = reader.surface
+            main.postDelayed(request.timeout, FRAME_TIMEOUT_MS)
+        } catch (error: Exception) {
+            endCapture(request)
+            finishScan()
+            saveStatus("画面取得開始に失敗: " + error.message)
+        }
+    }
+
+    private fun endCapture(request: CaptureRequest) {
+        if (pendingCapture !== request) return
+        pendingCapture = null
+        main.removeCallbacks(request.start)
+        main.removeCallbacks(request.timeout)
+        reader.setOnImageAvailableListener(null, null)
         try { virtualDisplay?.surface = null } catch (_: Exception) {}
         finishOverlayCapture()
     }
@@ -363,6 +381,7 @@ class ReviewCaptureService : Service() {
     override fun onDestroy() {
         stopped = true
         if (running === this) running = null
+        pendingCapture?.let(::endCapture)
         main.removeCallbacksAndMessages(null)
         virtualDisplay?.release()
         projection?.stop()
