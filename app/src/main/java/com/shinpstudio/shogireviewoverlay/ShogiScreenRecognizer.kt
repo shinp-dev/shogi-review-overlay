@@ -40,13 +40,22 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
             .bufferedReader().use { it.readText() }
     )
 
-    private var v8: V8Recognition? = null
+    private var v8: Pair<ReviewTarget, V8Recognition>? = null
+
+    private fun v8For(target: ReviewTarget): V8Recognition {
+        val current = v8
+        if (current?.first == target) return current.second
+        v8 = null
+        current?.second?.close()
+        return V8Recognition(context, target).also { v8 = target to it }
+    }
+
     fun recognize(frame: Bitmap, geometry: BoardRect, turn: Side, diagnostic: Boolean = false,
                   handFrames: Pair<BoardRect,BoardRect>? = null): BoardRecognition {
         if (OverlaySettings.useV8(context) && !diagnostic) {
             val frames = handFrames ?: return BoardRecognition(null,"上下の持ち駒枠を調整してください",0)
             return try {
-                val model = v8 ?: V8Recognition(context).also { v8 = it }
+                val model = v8For(OverlaySettings.target(context))
                 model.recognize(frame, geometry, frames.first, frames.second, turn)
             } catch (error: Exception) {
                 BoardRecognition(null,"DNN v8 初期化失敗: ${error.message}（設定で従来方式に戻せます）",0)
@@ -162,5 +171,5 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
         )
     }
 
-    override fun close() { v8?.close(); v8 = null; clearCache(); pixelsBuffer = IntArray(0) }
+    override fun close() { v8?.second?.close(); v8 = null; clearCache(); pixelsBuffer = IntArray(0) }
 }
