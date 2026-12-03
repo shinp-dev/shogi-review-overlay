@@ -2,6 +2,8 @@
 
 The v8 model format uses a board grid CNN (81 x 3 x 24 x 24), a hand strip detector (2 x 3 x 48 x 320), and a digit strip detector (2 x 3 x 96 x 640). All models use ONNX opset 13 and ship in the APK. The 320x320 board is sampled in a single 81-cell batch. The hand and digit detection threshold is 0.15.
 
+The Shogi Quest path reads the three calibrated regions from the original screenshot and downsamples only the board crop to 160 px wide, preserving its aspect ratio. It uses the original board sampling grid and model input dimensions. The hand and digit inputs are built from the original-resolution tray crops.
+
 Shogi Quest selects the models in `shogi_v8/quest/`. The hand and digit models were fine-tuned on Quest replay screenshots and augmented crops with the same manual frame input used by the app. In desktop evaluation on screenshots from a reserved match, the board and both hands matched the game record in all 116 positions with both the standard-like and narrower hand frames. Shogi Wars selects the original `shogi_v8/` models exported from shogi-detector-bench v8.
 
 Version `0.4.6-dnn` further trains the Quest hand and digit models on the same training match using hand crops based on the saved Pixel 8a frame settings. On the 116-position replay set, desktop evaluation using the saved device frames improved from 43 to 111 complete matches. Both reference frame configurations retained 116 complete matches on the same set. The replay data and v2 evaluation are available in the [dataset release](https://github.com/shinp-dev/shogi-review-overlay/releases/tag/quest-dnn-v2-data).

@@ -13,6 +13,7 @@ import kotlin.math.*
 internal class V8Recognition(context: Context, target: ReviewTarget) : AutoCloseable {
     private val env = OrtEnvironment.getEnvironment()
     private val models = mutableListOf<OrtSession>()
+    private val boardCropWidth = if (target == ReviewTarget.SHOGI_QUEST) 160 else null
     private val modelDirectory = when (target) {
         ReviewTarget.SHOGI_QUEST -> "shogi_v8/quest"
         ReviewTarget.SHOGI_WARS -> "shogi_v8"
@@ -41,63 +42,16 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         val w get() = r-l; val h get() = b-t
         fun rect() = RectF(l.toFloat(),t.toFloat(),r.toFloat(),b.toFloat())
     }
-    private data class Rgb(val w:Int,val h:Int,val px:IntArray) {
-        fun cut(c: Crop): Rgb {
-            val p=IntArray(c.w*c.h)
-            for(y in 0 until c.h) px.copyInto(p,y*c.w,(c.t+y)*w+c.l,(c.t+y)*w+c.r)
-            return Rgb(c.w,c.h,p)
-        }
+    private fun readRegion(frame: Bitmap, crop: Crop): V8ImageInput.Rgb {
+        val pixels = IntArray(crop.w * crop.h)
+        frame.getPixels(pixels, 0, crop.w, crop.l, crop.t, crop.w, crop.h)
+        return V8ImageInput.Rgb(crop.w, crop.h, pixels)
     }
     private data class D(val k:Int,val x:Float,val y:Float,val w:Float,val h:Float,val score:Float)
     private fun crop(r:RectF, w:Int,h:Int): Crop {
         require(r.left>=0 && r.top>=0 && r.right<=w && r.bottom<=h) { "枠が画面外です" }
         val c=Crop(r.left.roundToInt(),r.top.roundToInt(),r.right.roundToInt(),r.bottom.roundToInt())
         require(c.w>=8 && c.h>=8) { "枠が小さすぎます" }; return c
-    }
-    /** PIL-compatible separable triangle filter for resize (antialias on downsampling). */
-    private fun resize(src:Rgb,w:Int,h:Int):Rgb {
-        fun axis(srcN:Int,dstN:Int):List<Pair<IntArray,FloatArray>> = List(dstN) { i ->
-            val scale=srcN.toDouble()/dstN;val radius=max(1.0,scale);val center=(i+.5)*scale-.5
-            val lo=max(0,ceil(center-radius).toInt());val hi=min(srcN-1,floor(center+radius).toInt())
-            val indices=IntArray(hi-lo+1){lo+it};val weights=FloatArray(indices.size){max(0.0,1-abs(indices[it]-center)/radius).toFloat()};val sum=weights.sum();for(j in weights.indices) weights[j]/=sum
-            indices to weights
-        }
-        fun blend(indices:IntArray,weights:FloatArray,read:(Int)->Int):Int {
-            var r=0f;var g=0f;var b=0f
-            for(j in indices.indices){val p=read(indices[j]);val a=weights[j];r+=((p shr 16)and 255)*a;g+=((p shr 8)and 255)*a;b+=(p and 255)*a}
-            return (r.roundToInt().coerceIn(0,255) shl 16) or (g.roundToInt().coerceIn(0,255) shl 8) or b.roundToInt().coerceIn(0,255)
-        }
-        if(src.w==w && src.h==h)return src
-        val ax=axis(src.w,w);val ay=axis(src.h,h);val tmp=IntArray(w*src.h);val out=IntArray(w*h)
-        for(y in 0 until src.h)for(x in 0 until w){val (idx,wt)=ax[x];tmp[y*w+x]=blend(idx,wt){src.px[y*src.w+it]}}
-        for(y in 0 until h)for(x in 0 until w){val (idx,wt)=ay[y];out[y*w+x]=blend(idx,wt){tmp[it*w+x]}}
-        return Rgb(w,h,out)
-    }
-    private fun paste(canvas:Rgb, src:Rgb,tile:Crop):Crop {
-        val scale=min(tile.w.toDouble()/src.w,tile.h.toDouble()/src.h)
-        val w=(src.w*scale).roundToInt().coerceIn(1,tile.w);val h=(src.h*scale).roundToInt().coerceIn(1,tile.h)
-        val l=tile.l+(tile.w-w)/2;val t=tile.t+(tile.h-h)/2
-        val rgb=resize(src,w,h)
-        for(y in 0 until h)rgb.px.copyInto(canvas.px,(t+y)*canvas.w+l,y*w,(y+1)*w)
-        return Crop(l,t,l+w,t+h)
-    }
-    private fun channel(p:Int,c:Int)=((p shr (16-8*c)) and 255)/255f
-    private fun boardInput(src:Rgb, box:Crop):FloatArray {
-        val im=resize(src,320,320);val out=FloatArray(81*3*24*24)
-        // Exact align_corners=false grid_sample geometry from v7; all 81 cells one batch.
-        for(i in 0 until 81)for(y in 0 until 24)for(x in 0 until 24){
-            val sx=(box.l+(i%9*24+x+.5f)*box.w/216f)/3f-.5f
-            val sy=(box.t+(i/9*24+y+.5f)*box.h/216f)/3f-.5f
-            val x0=floor(sx).toInt();val y0=floor(sy).toInt();val fx=sx-x0;val fy=sy-y0
-            fun at(xx:Int,yy:Int,c:Int):Float=if(xx in 0 until 320 && yy in 0 until 320)channel(im.px[yy*320+xx],c)else 0f
-            for(c in 0..2) out[((i*3+c)*24+y)*24+x]=(at(x0,y0,c)*(1-fx)+at(x0+1,y0,c)*fx)*(1-fy)+(at(x0,y0+1,c)*(1-fx)+at(x0+1,y0+1,c)*fx)*fy
-        }
-        return out
-    }
-    private fun stripInput(canvas:Rgb, boxes:List<Crop>, w:Int,h:Int):FloatArray {
-        val out=FloatArray(2*3*w*h)
-        for(i in 0..1){val src=resize(canvas.cut(boxes[i]),w,h);for(c in 0..2)for(j in src.px.indices)out[(i*3+c)*w*h+j]=channel(src.px[j],c)}
-        return out
     }
     private fun execute(net:OrtSession,data:FloatArray,shape:LongArray):List<FloatArray> {
         return OnnxTensor.createTensor(env,FloatBuffer.wrap(data),shape).use { tensor ->
@@ -139,12 +93,12 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         try {
             val w=frame.width;val h=frame.height;val bc=crop(geometry.pixels(w,h),w,h);require(bc.w>=180 && bc.h>=180){"盤面枠が小さすぎます"}
             val original=listOf(crop(top.pixels(w,h),w,h),crop(bottom.pixels(w,h),w,h));require(original[0].b<=bc.t && original[1].t>=bc.b){"上下の持ち駒枠と盤面枠を重ねないでください"}
-            val px=IntArray(w*h);frame.getPixels(px,0,w,0,0,w,h);val src=Rgb(w,h,px);val canvas=Rgb(960,960,IntArray(960*960){0x727272})
-            val br=paste(canvas,src.cut(bc),Crop(160,160,800,800));val strips=listOf(paste(canvas,src.cut(original[0]),Crop(8,8,952,152)),paste(canvas,src.cut(original[1]),Crop(8,808,952,952)))
-            val logits=execute(boardNet,boardInput(canvas,br),longArrayOf(81,3,24,24))[0]
+            val boardTensor = V8ImageInput.board(readRegion(frame, bc), boardCropWidth)
+            val logits=execute(boardNet,boardTensor,longArrayOf(81,3,24,24))[0]
             val recognizedBoard=List(81){i->var k=0;for(j in 1..28)if(logits[i*29+j]>logits[i*29+k])k=j;if(k==0)null else{val token=boardKinds[(k-1)%14];Piece(PieceType.fromSfen(token.last()),if(k<=14)Side.BLACK else Side.WHITE,token.startsWith("+"))}}
             board=recognizedBoard; occupied=recognizedBoard.count{it!=null}
-            val ph=execute(handNet,stripInput(canvas,strips,320,48),longArrayOf(2,3,48,320));val pd=execute(digitNet,stripInput(canvas,strips,640,96),longArrayOf(2,3,96,640))
+            val strips = original.map { V8ImageInput.fitHand(readRegion(frame, it)) }
+            val ph=execute(handNet,V8ImageInput.hands(strips,320,48),longArrayOf(2,3,48,320));val pd=execute(digitNet,V8ImageInput.hands(strips,640,96),longArrayOf(2,3,96,640))
             val pieces=List(2){decode(ph[0],ph[1],it,7,320,48)};val digits=List(2){decode(pd[0],pd[1],it,10,640,96)}
             for(i in 0..1){val c=original[i];trace+=HandCropBox(c.l,c.t,c.r,c.b,"tray");pieces[i].mapNotNullTo(trace){detectionBox(c,it,"piece",PieceType.fromSfen(handKinds[it.k]).kanji)};digits[i].mapNotNullTo(trace){detectionBox(c,it,"digit",it.k.toString())}}
             val hands=mapOf(Side.WHITE to assign(pieces[0],digits[0]),Side.BLACK to assign(pieces[1],digits[1]))
