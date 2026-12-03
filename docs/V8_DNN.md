@@ -6,6 +6,13 @@ Shogi Quest selects the models in `shogi_v8/quest/`. The hand and digit models w
 
 Version `0.4.6-dnn` further trains the Quest hand and digit models on the same training match using hand crops based on the saved Pixel 8a frame settings. On the 116-position replay set, desktop evaluation using the saved device frames improved from 43 to 111 complete matches. Both reference frame configurations retained 116 complete matches on the same set. The replay data and v2 evaluation are available in the [dataset release](https://github.com/shinp-dev/shogi-review-overlay/releases/tag/quest-dnn-v2-data).
 
+Version `0.4.7-dnn` adds Quest hand-lance examples in both orientations, board augmentation for all 28 non-empty classes, and additional promoted-knight examples to distinguish them from promoted silvers. The desktop replay checks had 118/118 complete matches on the previously evaluated match and 116/116 on the other replay set using the saved Pixel 8a frame geometry. These results cover recognition of recorded screenshots on a PC.
+
 Settings: enable 新DNN認識（試験版） (default on); use 枠 to select 上持ち駒 / 盤面 / 下持ち駒 independently. Move the active rectangle, resize with bottom-right handle, 完了 saves all three for the selected app. Avoid clocks and include count badges. Top and bottom rectangles must not overlap the board. All annotation ink is hidden while capturing in v8. Recognition failures fail closed; switch off the experimental recognizer to use the existing path. As before, the user selects the side to move and must only use this for post-game review.
 
 Original model blob SHA-1s: board.onnx: a8537d3cd945ce4681bb1e78820b137b4671effa; digit.onnx: be2b1ed69008efb65682e3597581497260b247ad; hand.onnx: 81c60b4ae68457e8a7a13d5ebabff5b87d9c01f6.
+
+## Capture latency and automatic replay analysis
+
+- Measure capture, recognition, and engine time separately on the Pixel 8a. Replace the capture path's 500 ms of fixed delays with a wait for a fresh frame after the overlay is hidden, with a bounded timeout. Check that recognition results and overlay-free capture are preserved.
+- Explore opt-in automatic analysis for confirmed, completed replays. When stepping through a match, wait for a stable and validated position, skip repeats, and discard results if the board has advanced. Preserve the manual analysis button and validate rapid forward and backward stepping. Automatic analysis must stay inactive during live games.
