@@ -16,5 +16,5 @@ Original model blob SHA-1s: board.onnx: a8537d3cd945ce4681bb1e78820b137b4671effa
 
 ## Capture latency and automatic replay analysis
 
-- Measure capture, recognition, and engine time separately on the Pixel 8a. Replace the capture path's 500 ms of fixed delays with a wait for a fresh frame after the overlay is hidden, with a bounded timeout. Check that recognition results and overlay-free capture are preserved.
+- Manual capture gives the overlay 150 ms to redraw, drains any queued frame, and attaches the display surface. The first frame that can be acquired starts recognition. If no frame arrives, a final acquisition runs after a 950 ms timeout. Measure capture, recognition, and engine time separately on the Pixel 8a and verify that the controls and recognition marks stay out of the capture.
 - Explore opt-in automatic analysis for confirmed, completed replays. When stepping through a match, wait for a stable and validated position, skip repeats, and discard results if the board has advanced. Preserve the manual analysis button and validate rapid forward and backward stepping. Automatic analysis must stay inactive during live games.
