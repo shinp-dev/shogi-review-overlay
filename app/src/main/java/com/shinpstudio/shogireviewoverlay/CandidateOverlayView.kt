@@ -42,7 +42,7 @@ class CandidateOverlayView(context: Context) : View(context) {
         // origin rather than adding the board's correction a second time.
         canvas.save()
         canvas.translate(-location[0].toFloat(), -location[1].toFloat())
-        for (box in handCrops.sortedBy { when (it.kind) { "tray" -> 0; "slot" -> 1; "piece" -> 2; "badge" -> 3; else -> 4 } }) {
+        for (box in handCrops.sortedBy { when (it.kind) { "tray" -> 0; "slot" -> 1; "piece", "counted-piece" -> 2; "badge" -> 3; else -> 4 } }) {
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = dp(if (box.kind == "tray") 2f else if (box.kind == "digit") 1.7f else 1f)
             paint.color = when (box.kind) {
@@ -57,6 +57,28 @@ class CandidateOverlayView(context: Context) : View(context) {
             paint.style = Paint.Style.FILL
             paint.typeface = Typeface.DEFAULT_BOLD
             paint.textSize = dp(9f)
+            if (box.kind == "counted-piece") {
+                val padding = dp(2f)
+                val badgeWidth = paint.measureText(box.label) + padding * 2
+                val metrics = paint.fontMetrics
+                val badgeHeight = metrics.descent - metrics.ascent + padding
+                val left = (box.right - badgeWidth - dp(1f)).coerceAtLeast(location[0].toFloat())
+                var bottom = box.bottom - dp(1f)
+                // If the original red number occupies this corner, put the summary
+                // just above it, still aligned with the right edge of the piece.
+                val digit = handCrops.filter {
+                    it.kind == "digit" && it.left < left + badgeWidth && it.right > left &&
+                        it.top < bottom && it.bottom > bottom - badgeHeight
+                }.minByOrNull { it.top }
+                if (digit != null) bottom = digit.top - dp(1f)
+                bottom = bottom.coerceAtLeast(location[1] + badgeHeight)
+                paint.color = 0xF0FFFFFF.toInt()
+                canvas.drawRoundRect(left, bottom - badgeHeight, left + badgeWidth, bottom,
+                    dp(3f), dp(3f), paint)
+                paint.color = 0xFF18212B.toInt()
+                canvas.drawText(box.label, left + padding, bottom - padding / 2 - metrics.descent, paint)
+                continue
+            }
             val countLabel = box.kind == "badge" || box.kind == "digit"
             val w = paint.measureText(box.label) + dp(2f)
             val x = if (!countLabel) box.left.toFloat()

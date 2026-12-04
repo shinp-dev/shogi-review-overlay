@@ -100,8 +100,30 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             val strips = original.map { V8ImageInput.fitHand(readRegion(frame, it)) }
             val ph=execute(handNet,V8ImageInput.hands(strips,320,48),longArrayOf(2,3,48,320));val pd=execute(digitNet,V8ImageInput.hands(strips,640,96),longArrayOf(2,3,96,640))
             val pieces=List(2){decode(ph[0],ph[1],it,7,320,48)};val digits=List(2){decode(pd[0],pd[1],it,10,640,96)}
-            for(i in 0..1){val c=original[i];trace+=HandCropBox(c.l,c.t,c.r,c.b,"tray");pieces[i].mapNotNullTo(trace){detectionBox(c,it,"piece",PieceType.fromSfen(handKinds[it.k]).kanji)};digits[i].mapNotNullTo(trace){detectionBox(c,it,"digit",it.k.toString())}}
-            val hands=mapOf(Side.WHITE to assign(pieces[0],digits[0]),Side.BLACK to assign(pieces[1],digits[1]))
+            // Keep diagnostic rectangles available even when digit assignment fails.
+            val pieceTrace = List(2) { i ->
+                val c = original[i]
+                trace += HandCropBox(c.l, c.t, c.r, c.b, "tray")
+                val indices = pieces[i].mapNotNull { piece ->
+                    val type = PieceType.fromSfen(handKinds[piece.k])
+                    detectionBox(c, piece, "piece", type.kanji)?.let { box ->
+                        val index = trace.size
+                        trace += box
+                        index to type
+                    }
+                }
+                digits[i].mapNotNullTo(trace) { detectionBox(c, it, "digit", "") }
+                indices
+            }
+            fun readHand(i: Int): Map<PieceType, Int> {
+                val counts = assign(pieces[i], digits[i])
+                for ((index, type) in pieceTrace[i]) {
+                    trace[index] = trace[index].copy(kind = "counted-piece",
+                        label = type.kanji + counts.getValue(type))
+                }
+                return counts
+            }
+            val hands = mapOf(Side.WHITE to readHand(0), Side.BLACK to readHand(1))
             val pos=ShogiPosition(recognizedBoard,turn,hands,1)
             require(Side.entries.all { side -> recognizedBoard.count { it?.type==PieceType.KING && it.side==side }==1 }) { "王の枚数が不正" }
             require(ReviewStateTracker.inventoryIsValid(pos)){"駒種別の総枚数が不整合"}
