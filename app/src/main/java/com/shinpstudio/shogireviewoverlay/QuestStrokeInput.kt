@@ -18,18 +18,20 @@ internal object QuestStrokeInput {
         (1f - (edge - .29f) / .12f).coerceIn(0f, 1f)
     }
 
-    fun build(source: V8ImageInput.Rgb, rgb: FloatArray): FloatArray {
+    fun build(source: V8ImageInput.Rgb, rgb: FloatArray, cells: List<Int> = (0 until 81).toList()): FloatArray {
         require(rgb.size == 81 * 3 * area)
-        val ink = V8ImageInput.board(strokePixels(source), 160)
-        return FloatArray(81 * 5 * area).also { out ->
-            for (cell in 0 until 81) {
-                val dst = cell * 5 * area
-                val src = cell * 3 * area
-                rgb.copyInto(out, dst, src, src + 3 * area)
+        require(cells.isNotEmpty() && cells.all { it in 0 until 81 })
+        val ink = V8ImageInput.board(strokePixels(source), 160, cells)
+        return FloatArray(cells.size * 5 * area).also { out ->
+            for ((slot, cell) in cells.withIndex()) {
+                val dst = slot * 5 * area
+                val rgbStart = cell * 3 * area
+                val inkStart = slot * 3 * area
+                rgb.copyInto(out, dst, rgbStart, rgbStart + 3 * area)
                 for (i in 0 until area) {
                     val gain = window[i / tile] * window[i % tile]
-                    out[dst + 3 * area + i] = ink[src + i] * gain
-                    out[dst + 4 * area + i] = ink[src + area + i] * gain
+                    out[dst + 3 * area + i] = ink[inkStart + i] * gain
+                    out[dst + 4 * area + i] = ink[inkStart + area + i] * gain
                 }
             }
         }

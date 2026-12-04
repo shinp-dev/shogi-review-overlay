@@ -19,7 +19,7 @@ internal object V8ImageInput {
     private const val CELL_SIZE = 24
     private const val GRID_SIZE = 9 * CELL_SIZE
 
-    fun board(source: Rgb, maxCropWidth: Int? = null): FloatArray {
+    fun board(source: Rgb, maxCropWidth: Int? = null, cells: List<Int> = (0 until 81).toList()): FloatArray {
         val reduced = if (maxCropWidth != null && source.width > maxCropWidth) {
             val height = (source.height.toDouble() * maxCropWidth / source.width).roundToInt()
             resize(source, maxCropWidth, height.coerceAtLeast(1))
@@ -37,8 +37,8 @@ internal object V8ImageInput {
         val raster = resize(Rgb(BOARD_CANVAS_SIZE, BOARD_CANVAS_SIZE, canvas), size, size)
         val columns = boardAxis(left, crop.width)
         val rows = boardAxis(top, crop.height)
-        val out = FloatArray(81 * 3 * CELL_SIZE * CELL_SIZE)
-        for (cell in 0 until 81) {
+        val out = FloatArray(cells.size * 3 * CELL_SIZE * CELL_SIZE)
+        for ((slot, cell) in cells.withIndex()) {
             for (y in 0 until CELL_SIZE) for (x in 0 until CELL_SIZE) {
                 val (xx, fx) = columns[cell % 9 * CELL_SIZE + x]
                 val (yy, fy) = rows[cell / 9 * CELL_SIZE + y]
@@ -46,7 +46,7 @@ internal object V8ImageInput {
                 for (c in 0..2) {
                     val upper = channel(raster.pixels[offset], c) * (1 - fx) + channel(raster.pixels[offset + 1], c) * fx
                     val lower = channel(raster.pixels[offset + size], c) * (1 - fx) + channel(raster.pixels[offset + size + 1], c) * fx
-                    out[((cell * 3 + c) * CELL_SIZE + y) * CELL_SIZE + x] = upper * (1 - fy) + lower * fy
+                    out[((slot * 3 + c) * CELL_SIZE + y) * CELL_SIZE + x] = upper * (1 - fy) + lower * fy
                 }
             }
         }

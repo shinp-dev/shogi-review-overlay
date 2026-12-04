@@ -37,6 +37,22 @@ class QuestStrokeInputTest {
     }
 
     @Test
+    fun selectedSquaresEqualTheirFullBoardFeaturesInRequestedOrder() {
+        val edge = 162
+        val pixels = IntArray(edge * edge) { i -> (i.toLong() * 88513 % 0x1000000).toInt() }
+        val rgb = V8ImageInput.Rgb(edge, edge, pixels)
+        val fullRgb = V8ImageInput.board(rgb, 160)
+        val all = QuestStrokeInput.build(rgb, fullRgb)
+        val cells = listOf(40, 0, 80, 2)
+        val selected = QuestStrokeInput.build(rgb, fullRgb, cells)
+        val n = 5 * 24 * 24
+        assertEquals(cells.size * n, selected.size)
+        for ((i, cell) in cells.withIndex()) {
+            assertArrayEquals(all.copyOfRange(cell * n, (cell + 1) * n), selected.copyOfRange(i * n, (i + 1) * n), 0f)
+        }
+    }
+
+    @Test
     fun localContrastMatchesTheTrainingPreprocessor() {
         val width = 11
         val height = 9

@@ -24,6 +24,13 @@ object ReviewStateTracker {
             boardCount + held == expected.getValue(type)
         }
 
+    internal fun inventoryDelta(position: ShogiPosition): Map<PieceType, Int> =
+        PieceType.entries.associateWith { type ->
+            val boardCount = position.board.count { it?.type == type }
+            val held = Side.entries.sumOf { position.handCount(it, type) }
+            boardCount + held - expected.getValue(type)
+        }.filterValues { it != 0 }
+
     fun resolve(previous: ShogiPosition, scannedBoard: List<Piece?>): ShogiPosition? {
         if (scannedBoard.size != 81) return null
         if (previous.board == scannedBoard) return previous

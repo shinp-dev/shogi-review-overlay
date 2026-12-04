@@ -91,9 +91,9 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         for((i,p)in pieces.withIndex()){val ch=handKinds[p.k];val type=PieceType.fromSfen(ch);require(type !in result){"持ち駒の駒種が重複"};val raw=assigned[i].sortedBy{it.x}.joinToString(""){it.k.toString()};val n=if(raw.isEmpty())1 else raw.toIntOrNull()?:0;require(!raw.startsWith("0") && n in 1..caps.getValue(ch)){"持ち駒枚数が不正"};result[type]=n}
         return result
     }
-    private fun readBoard(net: OrtSession, input: FloatArray, channels: Long): List<Piece?> {
-        val z = execute(net,input,longArrayOf(81,channels,24,24),boardOnly=true)[0]
-        return List(81) { i ->
+    private fun readBoard(net: OrtSession, input: FloatArray, channels: Long, count: Int = 81): List<Piece?> {
+        val z = execute(net,input,longArrayOf(count.toLong(),channels,24,24),boardOnly=true)[0]
+        return List(count) { i ->
             var k = 0
             for (j in 1..28) if (z[i * 29 + j] > z[i * 29 + k]) k = j
             if (k == 0) null else {
@@ -168,31 +168,31 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             }
             val newer = if (quest) runCatching { digits(questDigit) }.getOrNull() else null
             val older by lazy(LazyThreadSafetyMode.NONE) { digits(digitNet) }
-            val main = candidate(board,original,pieces,newer ?: older,turn,start)
+            val firstDigits = newer ?: older
+            val main = candidate(board,original,pieces,firstDigits,turn,start)
             if (!quest || main.sfen != null) return main
-            if (newer != null) {
-                val previous = runCatching { candidate(board,original,pieces,older,turn,start,"・枚数再読込") }.getOrNull()
-                if (previous?.sfen != null) return previous
+            val previousDigits = if (newer != null) runCatching { older }.getOrNull() else null
+            if (previousDigits != null) {
+                val previous = candidate(board,original,pieces,previousDigits,turn,start,"・枚数再読込")
+                if (previous.sfen != null) return previous
             }
-            val recovered = runCatching {
-                val predicted = readBoard(questBoard,QuestStrokeInput.build(boardPixels,boardTensor),5)
-                // Promoted lances were absent from the recovery model's training game.
-                List(81) { i ->
-                    val previous = board[i]
-                    when {
-                        previous != null && previous.type == PieceType.LANCE && previous.promoted -> previous
-                        predicted[i]?.type == PieceType.LANCE && predicted[i]?.promoted == true -> previous
-                        else -> predicted[i]
-                    }
-                }
+            val handsAndDigits = listOfNotNull(firstDigits, previousDigits).mapNotNull { digits ->
+                val hands = runCatching {
+                    mapOf(Side.WHITE to assign(pieces[0], digits[0]), Side.BLACK to assign(pieces[1], digits[1]))
+                }.getOrNull() ?: return@mapNotNull null
+                hands to digits
+            }.distinctBy { it.first }
+            // Do not change the board to compensate for conflicting hand readings.
+            val (hands, resolvedDigits) = handsAndDigits.singleOrNull() ?: return main
+            val plan = QuestCellRecovery.plan(ShogiPosition(board, turn, hands, 1)) ?: return main
+            val readings = runCatching {
+                val input = QuestStrokeInput.build(boardPixels, boardTensor, plan.squares)
+                plan.squares.zip(readBoard(questBoard, input, 5, plan.squares.size)).toMap()
             }.getOrNull() ?: return main
-            if (recovered == board) return main
-            val retry = candidate(recovered,original,pieces,newer ?: older,turn,start,"・盤面再読込")
+            val repair = QuestCellRecovery.unique(listOf(plan), readings) ?: return main
+            val retry = candidate(repair.position.board,original,pieces,resolvedDigits,turn,start,
+                "・${Squares.japanese(repair.square)}再読込")
             if (retry.sfen != null) return retry
-            if (newer != null) {
-                val previous = runCatching { candidate(recovered,original,pieces,older,turn,start,"・盤面再読込") }.getOrNull()
-                if (previous?.sfen != null) return previous
-            }
             return main
         } catch (e: Exception) {
             return BoardRecognition(null,"DNN v8 認識未確定: ${e.message}",diagnostic?.count { it != null } ?: 0,diagnosticBoard=diagnostic)
