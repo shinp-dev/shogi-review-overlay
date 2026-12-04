@@ -13,7 +13,8 @@ import kotlin.math.*
 internal class V8Recognition(context: Context, target: ReviewTarget) : AutoCloseable {
     private val env = OrtEnvironment.getEnvironment()
     private val models = mutableListOf<OrtSession>()
-    private val boardCropWidth = if (target == ReviewTarget.SHOGI_QUEST) 160 else null
+    private val quest = target == ReviewTarget.SHOGI_QUEST
+    private val boardCropWidth = if (quest) 160 else null
     private val modelDirectory = when (target) {
         ReviewTarget.SHOGI_QUEST -> "shogi_v8/quest"
         ReviewTarget.SHOGI_WARS -> "shogi_v8"
@@ -30,6 +31,8 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
     private val boardNet: OrtSession
     private val handNet: OrtSession
     private val digitNet: OrtSession
+    private val questDigit by lazy(LazyThreadSafetyMode.NONE) { model("digit-jitter") }
+    private val questBoard by lazy(LazyThreadSafetyMode.NONE) { model("board-stroke-jitter") }
     init {
         try { boardNet = model("board"); handNet = model("hand"); digitNet = model("digit") }
         catch (e: Exception) { close(); throw e }
@@ -53,10 +56,10 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         val c=Crop(r.left.roundToInt(),r.top.roundToInt(),r.right.roundToInt(),r.bottom.roundToInt())
         require(c.w>=8 && c.h>=8) { "枠が小さすぎます" }; return c
     }
-    private fun execute(net:OrtSession,data:FloatArray,shape:LongArray):List<FloatArray> {
+    private fun execute(net:OrtSession,data:FloatArray,shape:LongArray,boardOnly:Boolean=false):List<FloatArray> {
         return OnnxTensor.createTensor(env,FloatBuffer.wrap(data),shape).use { tensor ->
             net.run(mapOf("image" to tensor)).use { result ->
-                val names=if(net===boardNet)listOf("logits")else listOf("logits","boxes")
+                val names=if(boardOnly)listOf("logits")else listOf("logits","boxes")
                 names.map { name -> val buf=(result.get(name).get() as OnnxTensor).floatBuffer;FloatArray(buf.remaining()).also { buf.get(it) } }
             }
         }
@@ -88,21 +91,28 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         for((i,p)in pieces.withIndex()){val ch=handKinds[p.k];val type=PieceType.fromSfen(ch);require(type !in result){"持ち駒の駒種が重複"};val raw=assigned[i].sortedBy{it.x}.joinToString(""){it.k.toString()};val n=if(raw.isEmpty())1 else raw.toIntOrNull()?:0;require(!raw.startsWith("0") && n in 1..caps.getValue(ch)){"持ち駒枚数が不正"};result[type]=n}
         return result
     }
-    fun recognize(frame:Bitmap, geometry:BoardRect, top:BoardRect,bottom:BoardRect,turn:Side):BoardRecognition {
-        val start=System.nanoTime();val trace=mutableListOf<HandCropBox>();var board:List<Piece?>?=null;var occupied=0
+    private fun readBoard(net: OrtSession, input: FloatArray, channels: Long): List<Piece?> {
+        val z = execute(net,input,longArrayOf(81,channels,24,24),boardOnly=true)[0]
+        return List(81) { i ->
+            var k = 0
+            for (j in 1..28) if (z[i * 29 + j] > z[i * 29 + k]) k = j
+            if (k == 0) null else {
+                val token = boardKinds[(k - 1) % 14]
+                Piece(PieceType.fromSfen(token.last()), if (k <= 14) Side.BLACK else Side.WHITE, token.startsWith("+"))
+            }
+        }
+    }
+
+    /** A failed alternative must not replace the diagnostics of the main reading. */
+    private fun candidate(
+        board: List<Piece?>, crops: List<Crop>, pieces: List<List<D>>, digits: List<List<D>>,
+        turn: Side, start: Long, suffix: String = "",
+    ): BoardRecognition {
+        val trace = mutableListOf<HandCropBox>()
+        val occupied = board.count { it != null }
         try {
-            val w=frame.width;val h=frame.height;val bc=crop(geometry.pixels(w,h),w,h);require(bc.w>=180 && bc.h>=180){"盤面枠が小さすぎます"}
-            val original=listOf(crop(top.pixels(w,h),w,h),crop(bottom.pixels(w,h),w,h));require(original[0].b<=bc.t && original[1].t>=bc.b){"上下の持ち駒枠と盤面枠を重ねないでください"}
-            val boardTensor = V8ImageInput.board(readRegion(frame, bc), boardCropWidth)
-            val logits=execute(boardNet,boardTensor,longArrayOf(81,3,24,24))[0]
-            val recognizedBoard=List(81){i->var k=0;for(j in 1..28)if(logits[i*29+j]>logits[i*29+k])k=j;if(k==0)null else{val token=boardKinds[(k-1)%14];Piece(PieceType.fromSfen(token.last()),if(k<=14)Side.BLACK else Side.WHITE,token.startsWith("+"))}}
-            board=recognizedBoard; occupied=recognizedBoard.count{it!=null}
-            val strips = original.map { V8ImageInput.fitHand(readRegion(frame, it)) }
-            val ph=execute(handNet,V8ImageInput.hands(strips,320,48),longArrayOf(2,3,48,320));val pd=execute(digitNet,V8ImageInput.hands(strips,640,96),longArrayOf(2,3,96,640))
-            val pieces=List(2){decode(ph[0],ph[1],it,7,320,48)};val digits=List(2){decode(pd[0],pd[1],it,10,640,96)}
-            // Keep diagnostic rectangles available even when digit assignment fails.
             val pieceTrace = List(2) { i ->
-                val c = original[i]
+                val c = crops[i]
                 trace += HandCropBox(c.l, c.t, c.r, c.b, "tray")
                 val indices = pieces[i].mapNotNull { piece ->
                     val type = PieceType.fromSfen(handKinds[piece.k])
@@ -118,18 +128,75 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             fun readHand(i: Int): Map<PieceType, Int> {
                 val counts = assign(pieces[i], digits[i])
                 for ((index, type) in pieceTrace[i]) {
-                    trace[index] = trace[index].copy(kind = "counted-piece",
-                        label = type.kanji + counts.getValue(type))
+                    trace[index] = trace[index].copy(kind = "counted-piece", label = type.kanji + counts.getValue(type))
                 }
                 return counts
             }
             val hands = mapOf(Side.WHITE to readHand(0), Side.BLACK to readHand(1))
-            val pos=ShogiPosition(recognizedBoard,turn,hands,1)
-            require(Side.entries.all { side -> recognizedBoard.count { it?.type==PieceType.KING && it.side==side }==1 }) { "王の枚数が不正" }
-            require(ReviewStateTracker.inventoryIsValid(pos)){"駒種別の総枚数が不整合"}
-            val ms=(System.nanoTime()-start)/1_000_000
-            return BoardRecognition(ReviewStateTracker.format(pos),"DNN v8: 盤上${occupied}枚・持ち駒${40-occupied}枚・${ms}ms",occupied,recognizedBoard,handCrops=trace)
-        } catch(e:Exception){return BoardRecognition(null,"DNN v8 認識未確定: ${e.message}",occupied,diagnosticBoard=board,handCrops=trace)}
+            val pos = ShogiPosition(board, turn, hands, 1)
+            require(Side.entries.all { side -> board.count { it?.type == PieceType.KING && it.side == side } == 1 }) { "王の枚数が不正" }
+            require(ReviewStateTracker.inventoryIsValid(pos)) { "駒種別の総枚数が不整合" }
+            val ms = (System.nanoTime() - start) / 1_000_000
+            return BoardRecognition(ReviewStateTracker.format(pos), "DNN v8$suffix: 盤上${occupied}枚・持ち駒${40-occupied}枚・${ms}ms", occupied, board, handCrops = trace)
+        } catch (e: Exception) {
+            return BoardRecognition(null, "DNN v8 認識未確定: ${e.message}", occupied, diagnosticBoard = board, handCrops = trace)
+        }
+    }
+
+    fun recognize(frame:Bitmap, geometry:BoardRect, top:BoardRect,bottom:BoardRect,turn:Side):BoardRecognition {
+        val start = System.nanoTime()
+        var diagnostic: List<Piece?>? = null
+        try {
+            val w = frame.width
+            val h = frame.height
+            val bc = crop(geometry.pixels(w,h),w,h)
+            require(bc.w >= 180 && bc.h >= 180) { "盤面枠が小さすぎます" }
+            val original = listOf(crop(top.pixels(w,h),w,h),crop(bottom.pixels(w,h),w,h))
+            require(original[0].b <= bc.t && original[1].t >= bc.b) { "上下の持ち駒枠と盤面枠を重ねないでください" }
+
+            val boardPixels = readRegion(frame,bc)
+            val boardTensor = V8ImageInput.board(boardPixels,boardCropWidth)
+            val board = readBoard(boardNet,boardTensor,3)
+            diagnostic = board
+            val strips = original.map { V8ImageInput.fitHand(readRegion(frame,it)) }
+            val ph = execute(handNet,V8ImageInput.hands(strips,320,48),longArrayOf(2,3,48,320))
+            val pieces = List(2) { decode(ph[0],ph[1],it,7,320,48) }
+            val digitTensor = V8ImageInput.hands(strips,640,96)
+            fun digits(net: OrtSession): List<List<D>> {
+                val z = execute(net,digitTensor,longArrayOf(2,3,96,640))
+                return List(2) { decode(z[0],z[1],it,10,640,96) }
+            }
+            val newer = if (quest) runCatching { digits(questDigit) }.getOrNull() else null
+            val older by lazy(LazyThreadSafetyMode.NONE) { digits(digitNet) }
+            val main = candidate(board,original,pieces,newer ?: older,turn,start)
+            if (!quest || main.sfen != null) return main
+            if (newer != null) {
+                val previous = runCatching { candidate(board,original,pieces,older,turn,start,"・枚数再読込") }.getOrNull()
+                if (previous?.sfen != null) return previous
+            }
+            val recovered = runCatching {
+                val predicted = readBoard(questBoard,QuestStrokeInput.build(boardPixels,boardTensor),5)
+                // Promoted lances were absent from the recovery model's training game.
+                List(81) { i ->
+                    val previous = board[i]
+                    when {
+                        previous != null && previous.type == PieceType.LANCE && previous.promoted -> previous
+                        predicted[i]?.type == PieceType.LANCE && predicted[i]?.promoted == true -> previous
+                        else -> predicted[i]
+                    }
+                }
+            }.getOrNull() ?: return main
+            if (recovered == board) return main
+            val retry = candidate(recovered,original,pieces,newer ?: older,turn,start,"・盤面再読込")
+            if (retry.sfen != null) return retry
+            if (newer != null) {
+                val previous = runCatching { candidate(recovered,original,pieces,older,turn,start,"・盤面再読込") }.getOrNull()
+                if (previous?.sfen != null) return previous
+            }
+            return main
+        } catch (e: Exception) {
+            return BoardRecognition(null,"DNN v8 認識未確定: ${e.message}",diagnostic?.count { it != null } ?: 0,diagnosticBoard=diagnostic)
+        }
     }
     override fun close(){models.asReversed().forEach{it.close()};models.clear()}
 }

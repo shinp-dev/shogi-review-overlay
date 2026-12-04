@@ -18,3 +18,9 @@ Original model blob SHA-1s: board.onnx: a8537d3cd945ce4681bb1e78820b137b4671effa
 
 - Manual capture gives the overlay 150 ms to redraw, drains any queued frame, and attaches the display surface. The first frame that can be acquired starts recognition. If no frame arrives, a final acquisition runs after a 950 ms timeout. Measure capture, recognition, and engine time separately on the Pixel 8a and verify that the controls and recognition marks stay out of the capture.
 - Explore opt-in automatic analysis for confirmed, completed replays. When stepping through a match, wait for a stable and validated position, skip repeats, and discard results if the board has advanced. Preserve the manual analysis button and validate rapid forward and backward stepping. Automatic analysis must stay inactive during live games.
+
+## 0.4.8 Quest crop-jitter recovery
+
+Quest first uses the existing RGB board and hand-kind networks with a new red-count detector. If the complete inventory is invalid, it can retry the previous count model and then a board model trained with translated crops and two additional dark/red stroke channels. The fallback also requires valid kings and total piece inventory, preserves the original result if still uncertain, and defers promoted-lance labels to the original board model. The Shogi Wars models and normal analysis flow are unchanged.
+
+PC replay checks on a separate 116-position Quest game: the RGB+stroke candidate matched 116/116 boards at the normal frame and 463/464 boards across four artificial offset configurations (the shipped RGB model matched 234/464 under the same offsets). The new count model with the unchanged hand-kind model matched both hands in 116/116 normal and 464/464 shifted cases (previously 462/464 shifted). Training used game 01 of the replay dataset and did not use the evaluation game. These are per-model replay scores, not Android-device or end-to-end recovery scores; the six-pawn case was not covered.

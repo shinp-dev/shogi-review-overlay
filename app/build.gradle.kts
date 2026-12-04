@@ -12,8 +12,8 @@ android {
         applicationId = "com.shinpstudio.shogireviewoverlay"
         minSdk = 29
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.4.7-dnn"
+        versionCode = 12
+        versionName = "0.4.8-dnn"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
