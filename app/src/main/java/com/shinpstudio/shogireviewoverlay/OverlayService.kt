@@ -83,10 +83,10 @@ class OverlayService : Service() {
 
         // Capture callbacks may only update an existing overlay. They must
         // never start a stopped service or recreate a window after Exit.
-        fun deliver(intent: Intent, expectedEpoch: Long = epoch) {
+        fun deliver(intent: Intent, expectedEpoch: Long = epoch, isCurrent: () -> Boolean = { true }) {
             val owner = running ?: return
             Handler(Looper.getMainLooper()).post {
-                if (running === owner && !owner.closing && epoch == expectedEpoch) {
+                if (running === owner && !owner.closing && epoch == expectedEpoch && isCurrent()) {
                     owner.handleAction(intent)
                 }
             }
@@ -137,7 +137,7 @@ class OverlayService : Service() {
         val channel = NotificationChannel(
             CHANNEL_ID, "将棋レビュー・オーバーレイ", NotificationManager.IMPORTANCE_LOW
         )
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        requireNotNull(getSystemService(NotificationManager::class.java)).createNotificationChannel(channel)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
