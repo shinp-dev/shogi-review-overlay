@@ -62,6 +62,19 @@ internal object V8ImageInput {
         GridSample(base - BOARD_CANVAS_ORIGIN / 3, coord - base)
     }
 
+    /** Crop and antialias a single board square without allocating a Bitmap. */
+    fun tile(source: Rgb, left: Int, top: Int, right: Int, bottom: Int, size: Int): IntArray {
+        require(left >= 0 && top >= 0 && right <= source.width && bottom <= source.height &&
+            right > left && bottom > top && size > 0)
+        val columns = filterAxis(right - left, size)
+        val rows = filterAxis(bottom - top, size)
+        val tmp = IntArray(size * (bottom - top))
+        for (y in top until bottom) for (x in 0 until size) {
+            tmp[(y - top) * size + x] = blend(source.pixels, y * source.width + left, 1, columns[x])
+        }
+        return IntArray(size * size) { i -> blend(tmp, i % size, size, rows[i / size]) }
+    }
+
     fun fitHand(source: Rgb): Rgb = fit(source, 944, 144)
 
     fun hands(strips: List<Rgb>, width: Int, height: Int): FloatArray {
