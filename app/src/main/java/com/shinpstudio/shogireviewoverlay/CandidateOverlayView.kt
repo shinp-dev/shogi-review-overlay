@@ -127,6 +127,14 @@ class CandidateOverlayView(context: Context) : View(context) {
 
     private var diagnostic = false
     private var capturingFrame = false
+    private var overlayVisible = true
+
+    /** Hide every annotation without changing the window or its capture geometry. */
+    internal fun setOverlayVisible(visible: Boolean) {
+        if (overlayVisible == visible) return
+        overlayVisible = visible
+        invalidate()
+    }
 
     fun setCapturingFrame(active: Boolean) {
         if (capturingFrame == active) return
@@ -299,7 +307,7 @@ class CandidateOverlayView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (width <= 0 || height <= 0) return
+        if (!overlayVisible || width <= 0 || height <= 0) return
         val board = OverlaySettings.displayBoard(context, width, height)
         if (!capturingFrame && candidates.isNotEmpty()) {
             candidates.forEachIndexed { i, entry -> drawCandidate(canvas, board, i, entry) }

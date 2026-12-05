@@ -43,6 +43,16 @@ enum class ReviewTarget(val storageValue: String) {
     SHOGI_QUEST("quest")
 }
 
+/** Quest defaults in normalized overlay-viewport coordinates (portrait). */
+internal object QuestReviewFrameDefaults {
+    val board = BoardRect(0.008333334f, 0.1837069f, 0.98010695f, 0.49219513f)
+    val upper = BoardRect(0.24044077f, 0.124692425f, 0.74983704f, 0.049477834f)
+    val lower = BoardRect(0.023148147f, 0.6839268f, 0.73376983f, 0.05330419f)
+
+    fun initialHand(board: BoardRect, upperSide: Boolean): BoardRect? =
+        if (board != this.board) null else if (upperSide) upper else lower
+}
+
 object OverlaySettings {
     private const val PREFS = "shogi_overlay"
 
@@ -69,10 +79,8 @@ object OverlaySettings {
     fun board(context: Context): BoardRect {
         val p = preferences(context)
         val t = target(context)
-        // Quest's initial frame is estimated from the supplied 691x1536 review screenshot.
-        // Users can correct it with the normal drag/resize calibration.
         val default = if (t == ReviewTarget.SHOGI_QUEST)
-            BoardRect(0.012f, 0.179f, 0.977f, 0.480f)
+            QuestReviewFrameDefaults.board
         else
             BoardRect(0.02f, 0.285f, 0.96f, 0.475f)
         return BoardRect(
@@ -91,7 +99,12 @@ object OverlaySettings {
         val board = board(context)
         val room = if (upper) board.top else 1f - board.top - board.height
         val h = (board.height * .18f).coerceAtMost(room.coerceAtLeast(.015f))
-        val default = BoardRect(board.left, if (upper) (board.top-h).coerceAtLeast(0f) else (board.top+board.height).coerceAtMost(1f-h), board.width, h)
+        val relative = BoardRect(board.left, if (upper) (board.top-h).coerceAtLeast(0f) else (board.top+board.height).coerceAtMost(1f-h), board.width, h)
+        // For an existing custom board without saved hand frames, keep the
+        // relative fallback instead of putting a fixed tray over its board.
+        val default = if (t == ReviewTarget.SHOGI_QUEST)
+            QuestReviewFrameDefaults.initialHand(board, upper) ?: relative
+        else relative
         return BoardRect(p.getFloat(key(t,prefix+"left"),default.left),p.getFloat(key(t,prefix+"top"),default.top),p.getFloat(key(t,prefix+"width"),default.width),p.getFloat(key(t,prefix+"height"),default.height))
     }
     fun saveHandFrames(context: Context, upper: BoardRect, lower: BoardRect) {
