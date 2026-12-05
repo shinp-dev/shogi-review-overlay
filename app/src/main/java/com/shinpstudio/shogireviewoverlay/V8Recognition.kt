@@ -209,7 +209,12 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             val digitTensor = V8ImageInput.hands(strips,640,96)
             fun digits(net: OrtSession): List<List<D>> {
                 val z = execute(net,digitTensor,longArrayOf(2,3,96,640))
-                return List(2) { decode(z[0],z[1],it,10,640,96) }
+                return List(2) { side ->
+                    val detected = decode(z[0],z[1],side,10,640,96)
+                    if (!quest) detected else QuestDigitDeduplication.suppress(detected) { d ->
+                        QuestDigitDeduplication.Detection(d.k,d.x,d.y,d.w,d.h,d.score)
+                    }
+                }
             }
             val newer = if (quest) runCatching { digits(questDigit) }.getOrNull() else null
             val older by lazy(LazyThreadSafetyMode.NONE) { digits(digitNet) }
