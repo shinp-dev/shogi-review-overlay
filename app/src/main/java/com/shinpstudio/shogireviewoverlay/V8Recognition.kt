@@ -99,6 +99,50 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         for((i,p)in pieces.withIndex()){val ch=handKinds[p.k];val type=PieceType.fromSfen(ch);require(type !in result){"持ち駒の駒種が重複"};val raw=assigned[i].sortedBy{it.x}.joinToString(""){it.k.toString()};val n=if(raw.isEmpty())1 else raw.toIntOrNull()?:0;require(!raw.startsWith("0") && n in 1..caps.getValue(ch)){"持ち駒枚数が不正"};result[type]=n}
         return result
     }
+    private fun digitNeighbors(piece: D, digits: List<D>): Boolean = digits.any { digit ->
+        abs(piece.x - digit.x) <= .90f * piece.w + digit.w / 2 &&
+            abs(piece.y - digit.y) <= .90f * piece.h + digit.h / 2
+    }
+
+    /**
+     * Reclassify only affected trays, only after the unmodified reading fails.
+     * Do not silently change a piece separated from all actual red badges.
+     */
+    private fun retryHandsWithoutBadges(
+        regions: List<V8ImageInput.Rgb>, strips: List<V8ImageInput.Rgb>,
+        pieces: List<List<D>>, digits: List<List<D>>
+    ): List<List<D>>? {
+        val changed = List(2) { i ->
+            val tray = pieces[i]
+            val badges = digits[i]
+            val duplicates = tray.groupBy { it.k }.values.filter { it.size > 1 }.flatten()
+            if (duplicates.none { digitNeighbors(it,badges) }) null else {
+                val rgb = regions[i]
+                QuestHandBadgeMask.erase(rgb) { x,y ->
+                    badges.any { d ->
+                        abs((x + .5f) / rgb.width - d.x) <= d.w * .8f + .006f &&
+                            abs((y + .5f) / rgb.height - d.y) <= d.h * .8f + .006f
+                    }
+                }?.let { V8ImageInput.fitHand(it) }
+            }
+        }
+        if (changed.all { it == null }) return null
+        val read = execute(handNet,V8ImageInput.hands(List(2) { changed[it] ?: strips[it] },320,48),
+            longArrayOf(2,3,48,320))
+        return List(2) { i ->
+            if (changed[i] == null) pieces[i] else {
+                val original = pieces[i]
+                val patched = decode(read[0],read[1],i,7,320,48)
+                if (patched.isEmpty() || patched.size != patched.distinctBy { it.k }.size) return null
+                fun same(a: D,b: D): Boolean = a.k == b.k &&
+                    abs(a.x-b.x) <= max(.014f,.30f*a.w) && abs(a.y-b.y) <= max(.06f,.35f*a.h)
+                if (original.any { old -> !digitNeighbors(old,digits[i]) && patched.none { same(old,it) } } ||
+                    patched.any { new -> !digitNeighbors(new,digits[i]) && original.none { same(new,it) } }) return null
+                patched
+            }
+        }
+    }
+
     private fun readBoard(net: OrtSession, input: FloatArray, channels: Long, count: Int = 81): List<Piece?> {
         val z = execute(net,input,longArrayOf(count.toLong(),channels,24,24),boardOnly=true)[0]
         return List(count) { i ->
@@ -179,7 +223,8 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             } else null
             val initial = primary ?: readBoard(boardNet,boardTensor,3)
             diagnostic = initial
-            val strips = original.map { V8ImageInput.fitHand(readRegion(frame,it)) }
+            val handPixels = original.map { readRegion(frame,it) }
+            val strips = handPixels.map { V8ImageInput.fitHand(it) }
             val ph = execute(handNet,V8ImageInput.hands(strips,320,48),longArrayOf(2,3,48,320))
             val pieces = List(2) { decode(ph[0],ph[1],it,7,320,48) }
             val digitTensor = V8ImageInput.hands(strips,640,96)
@@ -211,6 +256,13 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
                     if (previous.sfen != null) return previous
                 }
             }
+            val trials by lazy(LazyThreadSafetyMode.NONE) {
+                listOfNotNull(firstDigits,previousDigits).distinct().mapNotNull { counts ->
+                    runCatching { retryHandsWithoutBadges(handPixels,strips,pieces,counts) }.getOrNull()
+                        ?.let { it to counts }
+                }
+            }
+
             val handsAndDigits = listOfNotNull(firstDigits, previousDigits).mapNotNull { digits ->
                 val hands = runCatching {
                     mapOf(Side.WHITE to assign(pieces[0], digits[0]), Side.BLACK to assign(pieces[1], digits[1]))
@@ -218,17 +270,30 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
                 hands to digits
             }.distinctBy { it.first }
             // Do not change the board to compensate for conflicting hand readings.
-            val (hands, resolvedDigits) = handsAndDigits.singleOrNull() ?: return main
-            val plan = QuestCellRecovery.plan(ShogiPosition(board, turn, hands, 1)) ?: return main
-            val readings = runCatching {
-                val input = QuestStrokeInput.build(boardPixels, boardTensor, plan.squares)
-                plan.squares.zip(readBoard(questBoard, input, 5, plan.squares.size)).toMap()
-            }.getOrNull() ?: return main
-            val repair = QuestCellRecovery.unique(listOf(plan), readings) ?: return main
-            val retry = candidate(repair.position.board,original,pieces,resolvedDigits,turn,start,
-                "・${Squares.japanese(repair.square)}再読込")
-            if (retry.sfen != null) return retry
-            return main
+            if (handsAndDigits.size == 1) {
+                val (hands,resolvedDigits) = handsAndDigits.single()
+                val plan = QuestCellRecovery.plan(ShogiPosition(board,turn,hands,1))
+                if (plan != null) {
+                    val readings = runCatching {
+                        val input = QuestStrokeInput.build(boardPixels,boardTensor,plan.squares)
+                        plan.squares.zip(readBoard(questBoard,input,5,plan.squares.size)).toMap()
+                    }.getOrNull()
+                    val repair = readings?.let { QuestCellRecovery.unique(listOf(plan),it) }
+                    if (repair != null) {
+                        val retry = candidate(repair.position.board,original,pieces,resolvedDigits,turn,start,
+                            "・${Squares.japanese(repair.square)}再読込")
+                        if (retry.sfen != null) return retry
+                    }
+                }
+            }
+            val candidateBoards = listOfNotNull(primary,board).distinct()
+            val repairedHands = trials.flatMap { (retry,counts) ->
+                candidateBoards.map { proposed ->
+                    val suffix = if (proposed == primary) "・盤面CNN・持ち駒再読込" else "・持ち駒再読込"
+                    candidate(proposed,original,retry,counts,turn,start,suffix)
+                }
+            }.filter { it.sfen != null }.distinctBy { it.sfen }
+            return repairedHands.singleOrNull() ?: main
         } catch (e: Exception) {
             resetBoardCache()
             return BoardRecognition(null,"DNN v8 認識未確定: ${e.message}",diagnostic?.count { it != null } ?: 0,diagnosticBoard=diagnostic)
