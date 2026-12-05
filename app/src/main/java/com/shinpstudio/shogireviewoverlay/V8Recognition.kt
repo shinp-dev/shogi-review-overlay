@@ -33,6 +33,14 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
     private val digitNet: OrtSession
     private val questDigit by lazy(LazyThreadSafetyMode.NONE) { model("digit-jitter") }
     private val questBoard by lazy(LazyThreadSafetyMode.NONE) { model("board-stroke-jitter") }
+    private val cascadeStructure by lazy(LazyThreadSafetyMode.NONE) { model("board-cascade-structure") }
+    private val cascadeGlyph by lazy(LazyThreadSafetyMode.NONE) { model("board-cascade-glyph") }
+    private val cascade = QuestCascadeBoard()
+    private var cascadeFrame: Triple<Int, Int, Crop>? = null
+    fun resetBoardCache() {
+        cascade.reset()
+        cascadeFrame = null
+    }
     init {
         try { boardNet = model("board"); handNet = model("hand"); digitNet = model("digit") }
         catch (e: Exception) { close(); throw e }
@@ -96,11 +104,14 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         return List(count) { i ->
             var k = 0
             for (j in 1..28) if (z[i * 29 + j] > z[i * 29 + k]) k = j
-            if (k == 0) null else {
-                val token = boardKinds[(k - 1) % 14]
-                Piece(PieceType.fromSfen(token.last()), if (k <= 14) Side.BLACK else Side.WHITE, token.startsWith("+"))
-            }
+            boardPiece(k)
         }
+    }
+
+    private fun boardPiece(k: Int): Piece? {
+        if (k == 0) return null
+        val token = boardKinds[(k - 1) % 14]
+        return Piece(PieceType.fromSfen(token.last()), if (k <= 14) Side.BLACK else Side.WHITE, token.startsWith("+"))
     }
 
     /** A failed alternative must not replace the diagnostics of the main reading. */
@@ -155,9 +166,19 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             require(original[0].b <= bc.t && original[1].t >= bc.b) { "上下の持ち駒枠と盤面枠を重ねないでください" }
 
             val boardPixels = readRegion(frame,bc)
-            val boardTensor = V8ImageInput.board(boardPixels,boardCropWidth)
-            val board = readBoard(boardNet,boardTensor,3)
-            diagnostic = board
+            val boardTensor by lazy(LazyThreadSafetyMode.NONE) { V8ImageInput.board(boardPixels,boardCropWidth) }
+            val primary = if (quest) {
+                val key = Triple(w,h,bc)
+                if (key != cascadeFrame) { resetBoardCache(); cascadeFrame = key }
+                runCatching {
+                    val classes = cascade.read(boardPixels,
+                        { image, n -> execute(cascadeStructure,image,longArrayOf(n.toLong(),3,32,32),boardOnly=true)[0] },
+                        { image, n -> execute(cascadeGlyph,image,longArrayOf(n.toLong(),2,32,32),boardOnly=true)[0] })
+                    classes.map(::boardPiece)
+                }.getOrElse { resetBoardCache(); null }
+            } else null
+            val initial = primary ?: readBoard(boardNet,boardTensor,3)
+            diagnostic = initial
             val strips = original.map { V8ImageInput.fitHand(readRegion(frame,it)) }
             val ph = execute(handNet,V8ImageInput.hands(strips,320,48),longArrayOf(2,3,48,320))
             val pieces = List(2) { decode(ph[0],ph[1],it,7,320,48) }
@@ -169,12 +190,26 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             val newer = if (quest) runCatching { digits(questDigit) }.getOrNull() else null
             val older by lazy(LazyThreadSafetyMode.NONE) { digits(digitNet) }
             val firstDigits = newer ?: older
-            val main = candidate(board,original,pieces,firstDigits,turn,start)
+            val main = candidate(initial,original,pieces,firstDigits,turn,start,
+                if (primary != null) "・盤面CNN" else "")
             if (!quest || main.sfen != null) return main
             val previousDigits = if (newer != null) runCatching { older }.getOrNull() else null
             if (previousDigits != null) {
-                val previous = candidate(board,original,pieces,previousDigits,turn,start,"・枚数再読込")
+                val previous = candidate(initial,original,pieces,previousDigits,turn,start,
+                    if (primary != null) "・盤面CNN・枚数再読込" else "・枚数再読込")
                 if (previous.sfen != null) return previous
+            }
+            // A rejected new reading must not poison the next frame's cache.
+            // Keep the original board backstop and reuse the exact same hand detections.
+            val board = if (primary != null) {
+                resetBoardCache()
+                readBoard(boardNet,boardTensor,3)
+            } else initial
+            if (primary != null) {
+                for (counts in listOfNotNull(firstDigits, previousDigits).distinct()) {
+                    val previous = candidate(board,original,pieces,counts,turn,start,"・盤面従来方式")
+                    if (previous.sfen != null) return previous
+                }
             }
             val handsAndDigits = listOfNotNull(firstDigits, previousDigits).mapNotNull { digits ->
                 val hands = runCatching {
@@ -195,6 +230,7 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             if (retry.sfen != null) return retry
             return main
         } catch (e: Exception) {
+            resetBoardCache()
             return BoardRecognition(null,"DNN v8 認識未確定: ${e.message}",diagnostic?.count { it != null } ?: 0,diagnosticBoard=diagnostic)
         }
     }
