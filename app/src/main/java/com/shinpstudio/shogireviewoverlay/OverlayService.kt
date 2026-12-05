@@ -110,7 +110,7 @@ class OverlayService : Service() {
     private var controls: LinearLayout? = null
     private var adjustButton: Button? = null
     private var resultVisibilityButton: Button? = null
-    private var resultsVisible = true
+    private var annotationsVisible = true
     private var analyzeButton: Button? = null
     private var analyzeDownButton: Button? = null
     private var recognizedPieces: List<String> = emptyList()
@@ -226,7 +226,7 @@ class OverlayService : Service() {
                 controls?.visibility = View.VISIBLE
             }
             ACTION_START_REVIEW -> {
-                resultsVisible = true
+                annotationsVisible = true
                 clearRecognizedPieces()
                 clearUncertainSquares()
                 values = emptyList()
@@ -235,6 +235,7 @@ class OverlayService : Service() {
                 showPassive()
             }
             ACTION_TEST -> {
+                annotationsVisible = true
                 clearRecognizedPieces()
                 clearUncertainSquares()
                 values = emptyList() // Display test must be independent of stale engine candidates.
@@ -316,9 +317,9 @@ class OverlayService : Service() {
         adjustButton?.isEnabled = !busy
         resultVisibilityButton?.apply {
             isEnabled = !calibrating
-            text = if (resultsVisible) "非表示" else "表示"
-            contentDescription = if (resultsVisible) "解析結果を非表示" else "解析結果を表示"
-            isSelected = resultsVisible
+            text = if (annotationsVisible) "非表示" else "表示"
+            contentDescription = if (annotationsVisible) "解析結果と枠を非表示" else "解析結果と枠を表示"
+            isSelected = annotationsVisible
         }
     }
 
@@ -404,8 +405,8 @@ class OverlayService : Service() {
         }
         resultVisibilityButton = addButton("非表示", fixedWidthLabel = "非表示", minWidthDp = 48) {
             if (!calibrating) {
-                resultsVisible = !resultsVisible
-                (overlayView as? CandidateOverlayView)?.setCandidates(displayedCandidates())
+                annotationsVisible = !annotationsVisible
+                (overlayView as? CandidateOverlayView)?.setOverlayVisible(annotationsVisible)
                 refreshScanControls()
             }
         }
@@ -413,7 +414,6 @@ class OverlayService : Service() {
             if (calibrating) setStatus("先に枠調整を完了してください")
             else if (ReviewCaptureService.isScanBusy()) refreshScanControls()
             else if (ReviewCaptureService.requestScan(turn)) {
-                resultsVisible = true
                 setStatus("盤面を解析しています")
             }
             else setStatus("設定画面で画面共有を開始してください")
@@ -551,9 +551,6 @@ class OverlayService : Service() {
         }
     }
 
-    private fun displayedCandidates(): List<OverlayCandidate> =
-        if (resultsVisible) values else emptyList()
-
     private fun showPassive() {
         calibrating = false
         val existing = overlayView as? CandidateOverlayView
@@ -561,7 +558,8 @@ class OverlayService : Service() {
             // Reuse the same window. Recreating a fullscreen application
             // overlay every 4.5 seconds causes flicker and can lose the
             // window when Android briefly suspends our background service.
-            existing.setCandidates(displayedCandidates())
+            existing.setOverlayVisible(annotationsVisible)
+            existing.setCandidates(values)
             existing.setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             existing.setHandCrops(handCrops)
             existing.setUncertainSquares(uncertainSquares, uncertainDx, uncertainDy)
@@ -573,7 +571,8 @@ class OverlayService : Service() {
         }
         clearView()
         val view = CandidateOverlayView(this).apply {
-            setCandidates(displayedCandidates())
+            setOverlayVisible(annotationsVisible)
+            setCandidates(values)
             setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             setHandCrops(handCrops)
             setUncertainSquares(uncertainSquares, uncertainDx, uncertainDy)
