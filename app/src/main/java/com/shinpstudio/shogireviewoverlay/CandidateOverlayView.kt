@@ -42,7 +42,7 @@ class CandidateOverlayView(context: Context) : View(context) {
         // origin rather than adding the board's correction a second time.
         canvas.save()
         canvas.translate(-location[0].toFloat(), -location[1].toFloat())
-        for (box in handCrops.sortedBy { when (it.kind) { "tray" -> 0; "slot" -> 1; "piece" -> 2; "badge" -> 3; else -> 4 } }) {
+        for (box in handCrops.sortedBy { when (it.kind) { "tray" -> 0; "slot" -> 1; "piece", "counted-piece" -> 2; "badge" -> 3; else -> 4 } }) {
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = dp(if (box.kind == "tray") 2f else if (box.kind == "digit") 1.7f else 1f)
             paint.color = when (box.kind) {
@@ -57,11 +57,38 @@ class CandidateOverlayView(context: Context) : View(context) {
             paint.style = Paint.Style.FILL
             paint.typeface = Typeface.DEFAULT_BOLD
             paint.textSize = dp(9f)
-            val x = box.left.toFloat()
-            val y = if (box.kind == "badge") box.top + paint.textSize else box.bottom.toFloat()
+            if (box.kind == "counted-piece") {
+                val padding = dp(2f)
+                val badgeWidth = paint.measureText(box.label) + padding * 2
+                val metrics = paint.fontMetrics
+                val badgeHeight = metrics.descent - metrics.ascent + padding
+                val left = (box.right - badgeWidth - dp(1f)).coerceAtLeast(location[0].toFloat())
+                var bottom = box.bottom - dp(1f)
+                // If the original red number occupies this corner, put the summary
+                // just above it, still aligned with the right edge of the piece.
+                val digit = handCrops.filter {
+                    it.kind == "digit" && it.left < left + badgeWidth && it.right > left &&
+                        it.top < bottom && it.bottom > bottom - badgeHeight
+                }.minByOrNull { it.top }
+                if (digit != null) bottom = digit.top - dp(1f)
+                bottom = bottom.coerceAtLeast(location[1] + badgeHeight)
+                paint.color = 0xF0FFFFFF.toInt()
+                canvas.drawRoundRect(left, bottom - badgeHeight, left + badgeWidth, bottom,
+                    dp(3f), dp(3f), paint)
+                paint.color = 0xFF18212B.toInt()
+                canvas.drawText(box.label, left + padding, bottom - padding / 2 - metrics.descent, paint)
+                continue
+            }
+            val countLabel = box.kind == "badge" || box.kind == "digit"
+            val w = paint.measureText(box.label) + dp(2f)
+            val x = if (!countLabel) box.left.toFloat()
+                    else if (box.right + dp(3f) + w <= location[0] + width) box.right + dp(3f)
+                    else (box.left - dp(3f) - w).coerceAtLeast(location[0].toFloat())
+            val y = if (countLabel) maxOf(box.top + paint.textSize, location[1] + paint.textSize)
+                    else box.bottom.toFloat()
             paint.color = 0xE51F2630.toInt()
-            canvas.drawRect(x, y - paint.textSize, x + paint.measureText(box.label) + dp(2f), y + dp(2f), paint)
-            paint.color = if (box.kind == "badge") 0xFFFFD740.toInt() else Color.WHITE
+            canvas.drawRect(x, y - paint.textSize, x + w, y + dp(2f), paint)
+            paint.color = if (countLabel) 0xFFFFD740.toInt() else Color.WHITE
             canvas.drawText(box.label, x + dp(1f), y, paint)
         }
         canvas.restore()
@@ -100,6 +127,14 @@ class CandidateOverlayView(context: Context) : View(context) {
 
     private var diagnostic = false
     private var capturingFrame = false
+    private var overlayVisible = true
+
+    /** Hide every annotation without changing the window or its capture geometry. */
+    internal fun setOverlayVisible(visible: Boolean) {
+        if (overlayVisible == visible) return
+        overlayVisible = visible
+        invalidate()
+    }
 
     fun setCapturingFrame(active: Boolean) {
         if (capturingFrame == active) return
@@ -131,24 +166,6 @@ class CandidateOverlayView(context: Context) : View(context) {
             rect.left + (index % 9 + 0.5f) * rect.width() / 9f,
             rect.top + (index / 9 + 0.5f) * rect.height() / 9f
         )
-
-    private fun label(canvas: Canvas, x: Float, y: Float, text: String, color: Int, sp: Int) {
-        val textSize = resources.displayMetrics.scaledDensity * sp
-        paint.apply {
-            style = Paint.Style.FILL
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            this.textSize = textSize
-        }
-        val padding = dp(5f)
-        val w = paint.measureText(text) + padding * 2
-        val h = textSize + padding * 1.5f
-        val left = (x - w / 2f).coerceIn(dp(2f), width - w - dp(2f))
-        val top = (y - h).coerceAtLeast(dp(2f))
-        paint.color = 0xE51F2630.toInt()
-        canvas.drawRoundRect(left, top, left + w, top + h, dp(6f), dp(6f), paint)
-        paint.color = color
-        canvas.drawText(text, left + padding, top + h - padding * 0.75f, paint)
-    }
 
     private fun drawCandidate(canvas: Canvas, board: RectF, index: Int, entry: OverlayCandidate) {
         val color = colors[index]
@@ -214,16 +231,6 @@ class CandidateOverlayView(context: Context) : View(context) {
                 paint.style = Paint.Style.FILL
             }
         }
-        val marker = (index + 1).toString() + " " +
-            formatEngineScore(entry.score)
-        label(
-            canvas,
-            to.x,
-            rect.top + (if (index == 1) -dp(8f) else -dp(2f)),
-            marker,
-            color,
-            OverlaySettings.fontSp(context)
-        )
     }
 
     private fun drawPanel(canvas: Canvas, board: RectF) {
@@ -233,9 +240,16 @@ class CandidateOverlayView(context: Context) : View(context) {
         val panelHeight = lineHeight * candidates.size + dp(10f)
         val panelWidth = min(board.width() * 0.76f, dp(360f))
         val left = (board.right - panelWidth).coerceAtLeast(0f)
-        val below = board.bottom + dp(9f)
-        val top = if (below + panelHeight <= height - dp(8f)) below
-                  else (board.bottom - panelHeight - dp(7f)).coerceAtLeast(0f)
+        val upperTray = OverlaySettings.handFrame(context, true).pixels(width, height)
+        val lowerTray = OverlaySettings.handFrame(context, false).pixels(width, height)
+        val below = maxOf(board.bottom, lowerTray.bottom) + dp(9f)
+        val above = minOf(board.top, upperTray.top) - dp(9f) - panelHeight
+        // Never fall back to drawing move text over the board or either hand.
+        val top = when {
+            below + panelHeight <= height - dp(8f) -> below
+            above >= dp(8f) -> above
+            else -> return
+        }
 
         paint.style = Paint.Style.FILL
         paint.color = 0xE5212731.toInt()
@@ -258,23 +272,6 @@ class CandidateOverlayView(context: Context) : View(context) {
             val valueWidth = paint.measureText(value)
             canvas.drawText(value, left + panelWidth - valueWidth - dp(12f), rowY, paint)
         }
-    }
-
-    private fun drawHeader(canvas: Canvas, board: RectF) {
-        val size = OverlaySettings.fontSp(context) *
-            resources.displayMetrics.scaledDensity
-        val text = "将棋解析・候補 " + candidates.size + " 手"
-        paint.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        paint.textSize = size
-        val boxWidth = paint.measureText(text) + dp(24f)
-        val top = (board.top - dp(37f)).coerceAtLeast(0f)
-        val left = board.left + (board.width() - boxWidth) / 2
-        paint.color = 0xE5212731.toInt()
-        canvas.drawRoundRect(
-            left, top, left + boxWidth, top + dp(31f), dp(13f), dp(13f), paint
-        )
-        paint.color = Color.WHITE
-        canvas.drawText(text, left + dp(12f), top + dp(22f), paint)
     }
 
     private fun drawBoardFrame(canvas: Canvas, board: RectF) {
@@ -310,10 +307,9 @@ class CandidateOverlayView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (width <= 0 || height <= 0) return
+        if (!overlayVisible || width <= 0 || height <= 0) return
         val board = OverlaySettings.displayBoard(context, width, height)
         if (!capturingFrame && candidates.isNotEmpty()) {
-            drawHeader(canvas, board)
             candidates.forEachIndexed { i, entry -> drawCandidate(canvas, board, i, entry) }
             drawPanel(canvas, board)
         }
