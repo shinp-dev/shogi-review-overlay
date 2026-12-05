@@ -31,6 +31,7 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
     private val boardNet: OrtSession
     private val handNet: OrtSession
     private val digitNet: OrtSession
+    private val questHandInk by lazy(LazyThreadSafetyMode.NONE) { model("hand-ink") }
     private val questDigit by lazy(LazyThreadSafetyMode.NONE) { model("digit-jitter") }
     private val questBoard by lazy(LazyThreadSafetyMode.NONE) { model("board-stroke-jitter") }
     private val cascadeStructure by lazy(LazyThreadSafetyMode.NONE) { model("board-cascade-structure") }
@@ -114,10 +115,33 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         return Piece(PieceType.fromSfen(token.last()), if (k <= 14) Side.BLACK else Side.WHITE, token.startsWith("+"))
     }
 
+    private fun readQuestHandInk(pixels: List<V8ImageInput.Rgb>, crops: List<Crop>, board: Crop): List<List<D>> {
+        fun box(c: Crop) = QuestHandInk.Box(c.l,c.t,c.r,c.b)
+        val sides = List(2) { i -> QuestHandInk.plates(pixels[i],box(crops[i]),box(board),i==0) }
+        val plates = sides.flatten()
+        if (plates.isEmpty()) return listOf(emptyList(),emptyList())
+        val scores = execute(questHandInk,QuestHandInk.tensor(plates),
+            longArrayOf(plates.size.toLong(),2,32,32),boardOnly=true)[0]
+        require(scores.size==plates.size*QuestHandInk.KINDS.length)
+        var row = 0
+        return sides.mapIndexed { i,list ->
+            val c = crops[i]
+            list.map { p ->
+                val j = row++ * QuestHandInk.KINDS.length
+                var k = 0
+                for (v in 1 until QuestHandInk.KINDS.length) if (scores[j+v]>scores[j+k]) k = v
+                val b = p.bounds
+                D(handKinds.indexOf(QuestHandInk.KINDS[k]),
+                    ((b.l+b.r)*.5f-c.l)/c.w,((b.t+b.b)*.5f-c.t)/c.h,
+                    b.w.toFloat()/c.w,b.h.toFloat()/c.h,1f)
+            }
+        }
+    }
+
     /** A failed alternative must not replace the diagnostics of the main reading. */
     private fun candidate(
         board: List<Piece?>, crops: List<Crop>, pieces: List<List<D>>, digits: List<List<D>>,
-        turn: Side, start: Long, suffix: String = "",
+        turn: Side, start: Long, suffix: String = "", maxHandCount: Int = 18,
     ): BoardRecognition {
         val trace = mutableListOf<HandCropBox>()
         val occupied = board.count { it != null }
@@ -144,6 +168,7 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
                 return counts
             }
             val hands = mapOf(Side.WHITE to readHand(0), Side.BLACK to readHand(1))
+            require(hands.values.all { h -> h.values.all { it <= maxHandCount } }) { "2桁の枚数は従来方式で確認" }
             val pos = ShogiPosition(board, turn, hands, 1)
             require(Side.entries.all { side -> board.count { it?.type == PieceType.KING && it.side == side } == 1 }) { "王の枚数が不正" }
             require(ReviewStateTracker.inventoryIsValid(pos)) { "駒種別の総枚数が不整合" }
@@ -179,9 +204,8 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             } else null
             val initial = primary ?: readBoard(boardNet,boardTensor,3)
             diagnostic = initial
-            val strips = original.map { V8ImageInput.fitHand(readRegion(frame,it)) }
-            val ph = execute(handNet,V8ImageInput.hands(strips,320,48),longArrayOf(2,3,48,320))
-            val pieces = List(2) { decode(ph[0],ph[1],it,7,320,48) }
+            val handPixels = original.map { readRegion(frame,it) }
+            val strips = handPixels.map(V8ImageInput::fitHand)
             val digitTensor = V8ImageInput.hands(strips,640,96)
             fun digits(net: OrtSession): List<List<D>> {
                 val z = execute(net,digitTensor,longArrayOf(2,3,96,640))
@@ -190,6 +214,26 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             val newer = if (quest) runCatching { digits(questDigit) }.getOrNull() else null
             val older by lazy(LazyThreadSafetyMode.NONE) { digits(digitNet) }
             val firstDigits = newer ?: older
+            if (quest) {
+                val handInk = runCatching { readQuestHandInk(handPixels,original,bc) }.getOrNull()
+                if (handInk != null) {
+                    // Reuse the original digit network and whole-position validation.
+                    // If classification, assignment or inventory fails, the old hand
+                    // detector gets exactly the same inputs it used before.
+                    val tag = if (primary != null) "・盤面CNN・持ち駒CNN" else "・持ち駒CNN"
+                    val trial = candidate(initial,original,handInk,firstDigits,turn,start,tag,maxHandCount=9)
+                    if (trial.sfen != null) return trial
+                    val previous = if (newer != null) runCatching { older }.getOrNull() else null
+                    if (previous != null && previous != firstDigits) {
+                        val retry = candidate(initial,original,handInk,previous,turn,start,
+                            "$tag・枚数再読込",maxHandCount=9)
+                        if (retry.sfen != null) return retry
+                    }
+                }
+            }
+
+            val ph = execute(handNet,V8ImageInput.hands(strips,320,48),longArrayOf(2,3,48,320))
+            val pieces = List(2) { decode(ph[0],ph[1],it,7,320,48) }
             val main = candidate(initial,original,pieces,firstDigits,turn,start,
                 if (primary != null) "・盤面CNN" else "")
             if (!quest || main.sfen != null) return main
