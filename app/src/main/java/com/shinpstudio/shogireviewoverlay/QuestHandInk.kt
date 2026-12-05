@@ -70,7 +70,9 @@ internal object QuestHandInk {
         }
         if (centerGold < .32*(cx1-cx0)*(cy1-cy0)) return null
         val occupiedRows = rows.indices.filter { rows[it] >= .25*ww }
-        if (occupiedRows.isEmpty() || occupiedRows.size < .40*hh) return null
+        // A label or clipped frame edge can interrupt a few wide rows. Keep the
+        // center-gold and total-span gates instead of requiring 40% solid rows.
+        if (occupiedRows.isEmpty() || occupiedRows.size < .36*hh) return null
         val typical = medianSorted(occupiedRows.map { rows[it] }.sorted().toIntArray(),.60)
         val widest = occupiedRows.filter { rows[it] >= typical }
         val x0 = medianSorted(widest.map { left[it] }.sorted().toIntArray(),.5)
