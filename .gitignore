@@ -8,3 +8,5 @@ captures/
 
 .native-build/
 app/src/main/jniLibs/arm64-v8a/*.partial
+
+.book-cache/
