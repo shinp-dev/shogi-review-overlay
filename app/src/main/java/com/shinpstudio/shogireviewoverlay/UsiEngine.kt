@@ -40,7 +40,9 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
     }
 
     @Synchronized
-    fun analyze(sfen: String, position: ShogiPosition, count: Int, millis: Int): List<Candidate> {
+    fun analyze(sfen: String, position: ShogiPosition, count: Int, millis: Int,
+                onProgress: ((List<Candidate>) -> Unit)? = null,
+                legalMoves: List<ShogiMove> = ShogiRules.legalMoves(position)): List<Candidate> {
         val commands = UsiSearchCommands(count, millis,
             OverlaySettings.threads(context), OverlaySettings.hashMb(context))
         check(isInstalled(context)) { "やねうら王本体がAPKにありません（完全なGitチェックアウトから再ビルドしてください）" }
@@ -90,6 +92,8 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
 
             val output = executor.submit<Pair<List<UsiPrincipalVariation>, String?>> {
                 val pvByRank = mutableMapOf<Int, UsiPrincipalVariation>()
+                var lastProgressAt = 0L
+                var lastProgressDepth = -1
                 var bestmove: String? = null
                 val deadline = SystemClock.elapsedRealtime() + commands.thinkMillis + 5500L
                 while (SystemClock.elapsedRealtime() < deadline) {
@@ -105,6 +109,20 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
                         UsiInfoParser.score(pv) == null) continue
                     val old = pvByRank[pv.rank]
                     if (old == null || pv.depth >= old.depth) pvByRank[pv.rank] = pv
+                    // Only complete MultiPV iterations; never mix search depths.
+                    val now = SystemClock.elapsedRealtime()
+                    val iteration = pvByRank.values.filter { it.depth == pv.depth }
+                    val wanted = minOf(commands.candidateCount, legalMoves.size)
+                    if (onProgress != null && wanted > 0 && pv.depth >= 2 &&
+                        pv.depth > lastProgressDepth && iteration.size == wanted &&
+                        now - lastProgressAt >= 180L) {
+                        val preview = UsiInfoParser.candidates(position, iteration, null, wanted, legalMoves)
+                        if (preview.size == wanted) {
+                            lastProgressAt = now
+                            lastProgressDepth = pv.depth
+                            onProgress(preview)
+                        }
+                    }
                 }
                 pvByRank.values.sortedBy { it.rank } to bestmove
             }
@@ -112,8 +130,8 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
             val (multiPv, bestmove) = output.get(
                 commands.thinkMillis + 6500L, TimeUnit.MILLISECONDS)
             check(bestmove != null) { "エンジンの探索が完了しませんでした" }
-            val legal = ShogiRules.legalMoves(position)
-            val parsed = UsiInfoParser.candidates(position, multiPv, bestmove, commands.candidateCount)
+            val legal = legalMoves
+            val parsed = UsiInfoParser.candidates(position, multiPv, bestmove, commands.candidateCount, legal)
             Log.i("ShogiUsi", "legal=${legal.size} pv=${multiPv.map { it.moves.firstOrNull() }} " +
                 "bestmove=$bestmove accepted=${parsed.map { it.move.usi() }}")
             check(parsed.isNotEmpty()) {

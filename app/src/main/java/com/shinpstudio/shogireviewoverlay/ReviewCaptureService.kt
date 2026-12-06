@@ -31,9 +31,9 @@ class ReviewCaptureService : Service() {
         const val EXTRA_DATA = "projection_data"
         private const val CHANNEL = "shogi_capture"
         private const val NOTIFICATION_ID = 311
-        private const val OVERLAY_REDRAW_MS = 150L
+        private const val OVERLAY_REDRAW_MS = 100L
         private const val FRAME_TIMEOUT_MS = 950L
-        private const val PROBE_INTERVAL_MS = 420L
+        private const val PROBE_INTERVAL_MS = 120L
         private const val PROBE_TIMEOUT_MS = 300L
         @Volatile private var running: ReviewCaptureService? = null
         internal fun isScanBusy(): Boolean = running?.busy?.get() == true
@@ -219,6 +219,19 @@ class ReviewCaptureService : Service() {
         }
     }
 
+    // Main thread only: coalesce updates and request an immediate fresh probe.
+    private fun queuePublication(ticket: QuestAutoReview.Follow.Ticket, publish: () -> Unit) {
+        main.post {
+            if (!valid(ticket)) return@post
+            pendingPublication = ticket to publish
+            if (pendingCapture == null && !OverlayService.isCalibrating()) {
+                val request = CaptureRequest(probe = true)
+                pendingCapture = request
+                attachCapture(request)
+            }
+        }
+    }
+
     private fun observeProbe(frame: QuestAutoReview.Frame?) {
         val now = SystemClock.elapsedRealtime()
         if (autoFollow.observe(frame, now)) {
@@ -385,11 +398,13 @@ class ReviewCaptureService : Service() {
             if (ticket == null) saveStatus(text)
             else if (valid(ticket)) prefs.edit().putString("last_auto_status", text).apply()
         }
+        val recognitionStarted = SystemClock.elapsedRealtime()
         val state = try {
             recognizer.recognize(bitmap, geometry, selectedTurn, handFrames = handFrames)
         } catch (error: Exception) {
             BoardRecognition(null, "画像認識に失敗: " + error.message, 0)
         }
+        Log.i("ShogiPerf", "recognition_ms=${SystemClock.elapsedRealtime() - recognitionStarted}")
         if (state.board == null && state.sfen == null) {
             Log.d("ShogiOverlay", state.message + " " +
                 geometry.pixels(bitmap.width, bitmap.height))
@@ -425,7 +440,8 @@ class ReviewCaptureService : Service() {
             return
         }
         // Terminal review positions have no candidate arrows by definition.
-        if (ShogiRules.legalMoves(position).isEmpty()) {
+        val legalMoves = ShogiRules.legalMoves(position)
+        if (legalMoves.isEmpty()) {
             lastState = position
             val reason = if (ShogiRules.isInCheck(position, turn)) "詰み" else "終局"
             status("合法手なし（$reason）")
@@ -433,32 +449,56 @@ class ReviewCaptureService : Service() {
         }
         val sfen = ReviewStateTracker.format(position)
         if (!valid(ticket)) return
+        val searchStarted = SystemClock.elapsedRealtime()
+        fun resultIntent(values: List<Candidate>, provisional: Boolean) =
+            Intent(this, OverlayService::class.java).apply {
+                action = OverlayService.ACTION_UPDATE
+                putStringArrayListExtra("moves", ArrayList(values.map { it.move.usi() }))
+                putStringArrayListExtra("labels", ArrayList(values.map {
+                    if (provisional) "暫 " + it.label else it.label
+                }))
+                putExtra("scores", values.map { it.score }.toIntArray())
+            }
         try {
             val values = engine.analyze(
                 sfen, position, OverlaySettings.count(this),
-                prefs.getInt("think_ms", 1200)
+                prefs.getInt("think_ms", 1200),
+                onProgress = { preview ->
+                    if (valid(ticket) && !OverlayService.isCalibrating()) {
+                        val updated = resultIntent(preview, true)
+                        val publish: () -> Unit = {
+                            Log.i("ShogiPerf", "preview_ms=${SystemClock.elapsedRealtime() - searchStarted}")
+                            sendOverlay(updated, ticket)
+                        }
+                        if (ticket == null) publish()
+                        else queuePublication(ticket, publish)
+                    }
+                },
+                legalMoves = legalMoves
             )
-            val updated = Intent(this, OverlayService::class.java).apply {
-                action = OverlayService.ACTION_UPDATE
-                putStringArrayListExtra("moves", ArrayList(values.map { it.move.usi() }))
-                putStringArrayListExtra("labels", ArrayList(values.map { it.label }))
-                putExtra("scores", values.map { it.score }.toIntArray())
-            }
-            // Do not publish work that finished after Exit or during calibration.
+            val updated = resultIntent(values, false)
             if (!valid(ticket) || OverlayService.isCalibrating()) return
             lastState = position
-            val publish = {
-                // Only accepted, engine-validated positions may move the overlay.
+            val publish: () -> Unit = {
                 OverlaySettings.saveAlignment(this, state.offsetX, state.offsetY)
                 if (ticket != null) sendOverlay(diagnostics, ticket)
                 sendOverlay(updated, ticket)
                 prefs.edit().putString("last_auto_sfen", sfen).apply()
                 status("認識・探索成功: " + values.joinToString { it.label })
+                Log.i("ShogiPerf", "final_ms=${SystemClock.elapsedRealtime() - searchStarted}")
             }
             if (ticket == null) publish()
-            // Recheck a fresh frame before showing the result of an automatic search.
-            else main.post { if (valid(ticket)) pendingPublication = ticket to publish }
+            else queuePublication(ticket, publish)
         } catch (error: Exception) {
+            if (ticket == null) sendOverlay(diagnostics)
+            else main.post {
+                if (valid(ticket)) {
+                    pendingPublication = null
+                    sendOverlay(Intent(this, OverlayService::class.java).apply {
+                        action = OverlayService.ACTION_CLEAR
+                    }, ticket)
+                }
+            }
             status("エンジン解析失敗: " + error.message)
         }
     }

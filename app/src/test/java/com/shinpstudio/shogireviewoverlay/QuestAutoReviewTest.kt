@@ -21,8 +21,9 @@ class QuestAutoReviewTest {
     @Test fun twoStableSamplesAndOnlyOneClaim() {
         val state = QuestAutoReview.Follow()
         assertTrue(state.observe(cue(24), 100))
-        assertFalse(state.observe(cue(24, 1), 450))
-        assertEquals(24, state.takeStable(450)?.square)
+        assertFalse(state.observe(cue(24, 1), 220))
+        assertNull(state.takeStable(259))
+        assertEquals(24, state.takeStable(260)?.square)
         assertNull(state.takeStable(1500))
     }
     @Test fun rapidNavigationWaitsForLatestAndDuplicateSquareCanChange() {

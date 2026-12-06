@@ -50,9 +50,10 @@ object UsiInfoParser {
     /** Never invent scores or accept a move not in the current legal set. */
     fun candidates(
         position: ShogiPosition, variations: List<UsiPrincipalVariation>,
-        bestmove: String?, count: Int
+        bestmove: String?, count: Int,
+        legalMoves: List<ShogiMove> = ShogiRules.legalMoves(position)
     ): List<Candidate> {
-        val legal = ShogiRules.legalMoves(position).associateBy { it.usi() }
+        val legal = legalMoves.associateBy { it.usi() }
         val scored = variations.sortedBy { it.rank }.mapNotNull { pv ->
             val move = legal[pv.moves.firstOrNull()] ?: return@mapNotNull null
             val score = score(pv) ?: return@mapNotNull null

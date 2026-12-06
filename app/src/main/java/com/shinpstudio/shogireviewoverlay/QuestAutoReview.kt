@@ -92,7 +92,7 @@ internal object QuestAutoReview {
 
         fun takeStable(now: Long): Ticket? {
             val current = frame ?: return null
-            if (claimed || samples < 2 || now - since < 320) return null
+            if (claimed || samples < 2 || now - since < 160) return null
             claimed = true
             return Ticket(revision, current)
         }
