@@ -59,7 +59,8 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         frame.getPixels(pixels, 0, crop.w, crop.l, crop.t, crop.w, crop.h)
         return V8ImageInput.Rgb(crop.w, crop.h, pixels)
     }
-    private data class D(val k:Int,val x:Float,val y:Float,val w:Float,val h:Float,val score:Float)
+    private data class D(val k:Int,val x:Float,val y:Float,val w:Float,val h:Float,val score:Float,
+                         val alternatives: List<Int> = emptyList())
     private fun crop(r:RectF, w:Int,h:Int): Crop {
         require(r.left>=0 && r.top>=0 && r.right<=w && r.bottom<=h) { "枠が画面外です" }
         val c=Crop(r.left.roundToInt(),r.top.roundToInt(),r.right.roundToInt(),r.bottom.roundToInt())
@@ -74,7 +75,7 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         }
     }
     private fun sigmoid(x:Float)=1f/(1f+exp(-x))
-    private fun decode(logits:FloatArray,reg:FloatArray,i:Int,c:Int,w:Int,h:Int):List<D> {
+    private fun decode(logits:FloatArray,reg:FloatArray,i:Int,c:Int,w:Int,h:Int,rankPieces:Boolean=false):List<D> {
         val ww=w/4;val hh=h/4;val n=ww*hh;val cls=IntArray(n);val score=FloatArray(n)
         for(j in 0 until n){var k=0;for(q in 1 until c)if(logits[(i*c+q)*n+j]>logits[(i*c+k)*n+j])k=q;cls[j]=k;score[j]=sigmoid(logits[(i*c+k)*n+j])}
         val out=mutableListOf<D>()
@@ -82,7 +83,9 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             var peak=true;for(yy in max(0,y-1)..min(hh-1,y+1))for(xx in max(0,x-1)..min(ww-1,x+1))if(score[yy*ww+xx]>s)peak=false
             if(!peak)continue
             fun p(k:Int)=reg[(i*4+k)*n+j]
-            out+=D(cls[j],(x+p(0).coerceIn(0f,1f))*4/w,(y+p(1).coerceIn(0f,1f))*4/h,exp(p(2).coerceIn(-2f,5f))*4/w,exp(p(3).coerceIn(-2f,5f))*4/h,s)
+            val alternatives = if (rankPieces) (0 until c).filter { it != cls[j] }
+                .sortedByDescending { logits[(i*c+it)*n+j] }.take(2) else emptyList()
+            out+=D(cls[j],(x+p(0).coerceIn(0f,1f))*4/w,(y+p(1).coerceIn(0f,1f))*4/h,exp(p(2).coerceIn(-2f,5f))*4/w,exp(p(3).coerceIn(-2f,5f))*4/h,s,alternatives)
         };return out.sortedBy{it.x}
     }
     private fun detectionBox(c:Crop, d:D,kind:String,label:String):HandCropBox? {
@@ -90,14 +93,29 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         val t=(c.t+(d.y-d.h/2)*c.h).roundToInt().coerceIn(c.t,c.b);val b=(c.t+(d.y+d.h/2)*c.h).roundToInt().coerceIn(c.t,c.b)
         return if(l<r && t<b)HandCropBox(l,t,r,b,kind,label)else null
     }
-    private fun assign(pieces:List<D>,digits:List<D>):Map<PieceType,Int> {
+    private fun assignCounts(pieces:List<D>,digits:List<D>):List<Int> {
         val assigned=List(pieces.size){mutableListOf<D>()}
         for(d in digits){val matches=pieces.mapIndexedNotNull{idx,p ->
             val dx=max(0f,abs(d.x-p.x)-p.w/2)/p.w;val dy=max(0f,abs(d.y-p.y)-p.h/2)/p.h
             if(dx<=.65f && dy<=.65f)idx to (((d.x-p.x)/p.w).pow(2)+((d.y-p.y)/p.h).pow(2)) else null
         }.sortedBy{it.second};require(matches.isNotEmpty() && (matches.size==1 || matches[1].second-matches[0].second>=.10f)){"数字の対応先が不明です"};assigned[matches[0].first]+=d}
-        val result=mutableMapOf<PieceType,Int>()
-        for((i,p)in pieces.withIndex()){val ch=handKinds[p.k];val type=PieceType.fromSfen(ch);require(type !in result){"持ち駒の駒種が重複"};val raw=assigned[i].sortedBy{it.x}.joinToString(""){it.k.toString()};val n=if(raw.isEmpty())1 else raw.toIntOrNull()?:0;require(!raw.startsWith("0") && n in 1..caps.getValue(ch)){"持ち駒枚数が不正"};result[type]=n}
+        return assigned.map { group ->
+            val raw = group.sortedBy { it.x }.joinToString("") { it.k.toString() }
+            val n = if (raw.isEmpty()) 1 else raw.toIntOrNull() ?: 0
+            require(!raw.startsWith("0") && n in 1..18) { "持ち駒枚数が不正" }
+            n
+        }
+    }
+    private fun assign(pieces:List<D>,digits:List<D>):Map<PieceType,Int> {
+        val counts = assignCounts(pieces,digits)
+        val result = mutableMapOf<PieceType,Int>()
+        for ((i,p) in pieces.withIndex()) {
+            val ch = handKinds[p.k]
+            val type = PieceType.fromSfen(ch)
+            require(type !in result) { "持ち駒の駒種が重複" }
+            require(counts[i] <= caps.getValue(ch)) { "持ち駒枚数が不正" }
+            result[type] = counts[i]
+        }
         return result
     }
     private fun readBoard(net: OrtSession, input: FloatArray, channels: Long, count: Int = 81): List<Piece?> {
@@ -133,7 +151,10 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
                 val b = p.bounds
                 D(handKinds.indexOf(QuestHandInk.KINDS[k]),
                     ((b.l+b.r)*.5f-c.l)/c.w,((b.t+b.b)*.5f-c.t)/c.h,
-                    b.w.toFloat()/c.w,b.h.toFloat()/c.h,1f)
+                    b.w.toFloat()/c.w,b.h.toFloat()/c.h,1f,
+                    QuestHandInk.KINDS.indices.filter { it != k }
+                        .sortedByDescending { scores[j+it] }.take(2)
+                        .map { handKinds.indexOf(QuestHandInk.KINDS[it]) })
             }
         }
     }
@@ -179,6 +200,31 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         }
     }
 
+    /** Keep plate geometry and digit assignment fixed. Only one classified kind
+     * may change, and only to a model-ranked alternative with exact inventory. */
+    private fun recoverHandKinds(
+        board: List<Piece?>, crops: List<Crop>, pieces: List<List<D>>, digits: List<List<D>>,
+        turn: Side, start: Long, maxHandCount: Int = 18,
+    ): BoardRecognition? = runCatching {
+        val slots = pieces.flatMapIndexed { side, row ->
+            val counts = assignCounts(row, digits[side])
+            row.mapIndexed { i, d ->
+                QuestHandClassRecovery.Slot(
+                    if (side == 0) Side.WHITE else Side.BLACK,
+                    PieceType.fromSfen(handKinds[d.k]), counts[i],
+                    d.alternatives.map { PieceType.fromSfen(handKinds[it]) })
+            }
+        }
+        if (slots.any { it.count > maxHandCount }) return@runCatching null
+        val repair = QuestHandClassRecovery.unique(board, turn, slots) ?: return@runCatching null
+        var index = 0
+        val corrected = pieces.map { row -> row.map { d ->
+            if (index++ == repair.index) d.copy(k = handKinds.indexOf(repair.type.sfen)) else d
+        } }
+        candidate(board,crops,corrected,digits,turn,start,"・持ち駒種別補正",maxHandCount)
+            .takeIf { it.sfen != null }
+    }.getOrNull()
+
     fun recognize(frame:Bitmap, geometry:BoardRect, top:BoardRect,bottom:BoardRect,turn:Side):BoardRecognition {
         val start = System.nanoTime()
         var diagnostic: List<Piece?>? = null
@@ -219,8 +265,8 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             val newer = if (quest) runCatching { digits(questDigit) }.getOrNull() else null
             val older by lazy(LazyThreadSafetyMode.NONE) { digits(digitNet) }
             val firstDigits = newer ?: older
+            val handInk = if (quest) runCatching { readQuestHandInk(handPixels,original,bc) }.getOrNull() else null
             if (quest) {
-                val handInk = runCatching { readQuestHandInk(handPixels,original,bc) }.getOrNull()
                 if (handInk != null) {
                     // Reuse the original digit network and whole-position validation.
                     // If classification, assignment or inventory fails, the old hand
@@ -238,7 +284,7 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             }
 
             val ph = execute(handNet,V8ImageInput.hands(strips,320,48),longArrayOf(2,3,48,320))
-            val pieces = List(2) { decode(ph[0],ph[1],it,7,320,48) }
+            val pieces = List(2) { decode(ph[0],ph[1],it,7,320,48,rankPieces=quest) }
             val main = candidate(initial,original,pieces,firstDigits,turn,start,
                 if (primary != null) "・盤面CNN" else "")
             if (!quest || main.sfen != null) return main
@@ -247,6 +293,19 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
                 val previous = candidate(initial,original,pieces,previousDigits,turn,start,
                     if (primary != null) "・盤面CNN・枚数再読込" else "・枚数再読込")
                 if (previous.sfen != null) return previous
+            }
+            // Try only model-supported single-kind corrections after both
+            // unmodified detectors have failed. Conflicting valid SFENs are not
+            // resolved by guessing; retain the existing backstop instead.
+            val repairedHands = listOfNotNull(firstDigits, previousDigits).distinct().flatMap { counts ->
+                listOfNotNull(
+                    handInk?.let { recoverHandKinds(initial,original,it,counts,turn,start,9) },
+                    recoverHandKinds(initial,original,pieces,counts,turn,start))
+            }.distinctBy { it.sfen }
+            if (repairedHands.size == 1) return repairedHands.single()
+            if (repairedHands.size > 1) {
+                resetBoardCache()
+                return main
             }
             // A rejected new reading must not poison the next frame's cache.
             // Keep the original board backstop and reuse the exact same hand detections.
