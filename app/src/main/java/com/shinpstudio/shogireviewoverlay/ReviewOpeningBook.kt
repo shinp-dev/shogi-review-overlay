@@ -36,6 +36,32 @@ internal object ReviewOpeningBook {
     // Move number is deliberately excluded; hand ownership and side to move are retained.
     fun key(sfen: String): String = sfen.trim().split(Regex("\\s+")).take(3).joinToString(" ")
 
+    private fun swapCase(ch: Char): Char =
+        if (ch.isUpperCase()) ch.lowercaseChar() else ch.uppercaseChar()
+
+    // The published petabook uses flipped positions to reduce its size.
+    fun flippedKey(sfen: String): String {
+        val parts = key(sfen).split(" ")
+        val board = parts[0].split("/").asReversed().joinToString("/") { row ->
+            Regex("\\+?[A-Za-z]|[1-9]").findAll(row).map { it.value }.toList()
+                .asReversed().joinToString("") { token -> token.map { swapCase(it) }.joinToString("") }
+        }
+        val handCounts = Regex("([0-9]*)([A-Za-z])").findAll(parts[2]).associate {
+            swapCase(it.groupValues[2][0]) to it.groupValues[1]
+        }
+        val hands = "RBGSNLPrbgsnlp".mapNotNull { ch ->
+            handCounts[ch]?.let { it + ch }
+        }.joinToString("").ifEmpty { "-" }
+        return board + (if (parts[1] == "b") " w " else " b ") + hands
+    }
+
+    fun flippedMove(move: String): String {
+        fun square(s: String): String = (10 - s[0].digitToInt()).toString() + ('i' - (s[1] - 'a'))
+        return if (move.length == 4 && move[1] == '*') move.take(2) + square(move.substring(2))
+        else if (move.length in 4..5) square(move.take(2)) + square(move.substring(2, 4)) + move.drop(4)
+        else move
+    }
+
     fun lookup(context: Context, position: ShogiPosition, count: Int,
                legalMoves: List<ShogiMove>): List<Candidate> {
         if (legalMoves.isEmpty()) return emptyList()
@@ -44,14 +70,20 @@ internal object ReviewOpeningBook {
             val legal = legalMoves.associateBy { it.usi() }
             val result = mutableListOf<Candidate>()
             SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
-                db.rawQuery(
-                    "SELECT move, score FROM book WHERE position = ? ORDER BY score DESC, depth DESC, move ASC",
-                    arrayOf(key(ReviewStateTracker.format(position)))
-                ).use { cursor ->
-                    while (cursor.moveToNext() && result.size < count.coerceIn(1, 3)) {
-                        val move = legal[cursor.getString(0)] ?: continue
-                        result += Candidate(move, cursor.getInt(1), "定跡 " + move.japanese(position))
+                val sfen = ReviewStateTracker.format(position)
+                for (flipped in listOf(false, true)) {
+                    val lookupKey = if (flipped) flippedKey(sfen) else key(sfen)
+                    db.rawQuery(
+                        "SELECT move, score FROM book WHERE position = ? ORDER BY score DESC, depth DESC, move ASC",
+                        arrayOf(lookupKey)
+                    ).use { cursor ->
+                        while (cursor.moveToNext() && result.size < count.coerceIn(1, 3)) {
+                            val usi = cursor.getString(0)
+                            val move = legal[if (flipped) flippedMove(usi) else usi] ?: continue
+                            result += Candidate(move, cursor.getInt(1), "定跡 " + move.japanese(position))
+                        }
                     }
+                    if (result.isNotEmpty()) break
                 }
             }
             result
