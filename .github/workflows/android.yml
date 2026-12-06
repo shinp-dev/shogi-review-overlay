@@ -14,6 +14,21 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install 7-Zip (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full
+      - name: Check 7-Zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path "$env:ProgramFiles\7-Zip\7z.exe") -and !(Get-Command 7z -ErrorAction SilentlyContinue)) { choco install 7zip -y }
+      - uses: actions/cache@v4
+        with:
+          path: .book-cache
+          key: petabook-20250505c-158a891f
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -48,6 +63,23 @@ jobs:
               assert engine[:6] == bytes([127, 69, 76, 70, 2, 1])
               assert engine[16:20] == bytes([3, 0, 183, 0])
               assert hashlib.sha256(engine).digest() == hashlib.sha256(native.read_bytes()).digest()
+          PY
+      - name: Verify full opening book and license in APK
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import hashlib, sqlite3, tempfile
+          with ZipFile("app/build/outputs/apk/debug/app-debug.apk") as apk, tempfile.TemporaryDirectory() as folder:
+              name = "assets/review-book-v1.sqlite"
+              assert apk.getinfo(name).file_size > 1000000
+              assert b"MIT License" in apk.read("assets/review-book-license.txt")
+              db = Path(apk.extract(name, folder))
+              with sqlite3.connect(db) as conn:
+                  assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+                  assert conn.execute("SELECT count(*) FROM book").fetchone()[0] >= 2000000
+                  assert conn.execute("SELECT 1 FROM book WHERE position=? LIMIT 1", ("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b -",)).fetchone()
           PY
       - uses: actions/upload-artifact@v4
         if: success()
