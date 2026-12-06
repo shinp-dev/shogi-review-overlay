@@ -43,6 +43,11 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
     fun analyze(sfen: String, position: ShogiPosition, count: Int, millis: Int,
                 onProgress: ((List<Candidate>) -> Unit)? = null,
                 legalMoves: List<ShogiMove> = ShogiRules.legalMoves(position)): List<Candidate> {
+        val bookCandidates = ReviewOpeningBook.lookup(context, position, count, legalMoves)
+        if (bookCandidates.isNotEmpty()) {
+            Log.i("ShogiBook", "Opening book hit: ${bookCandidates.size} legal candidates")
+            return bookCandidates
+        }
         val commands = UsiSearchCommands(count, millis,
             OverlaySettings.threads(context), OverlaySettings.hashMb(context))
         check(isInstalled(context)) { "やねうら王本体がAPKにありません（完全なGitチェックアウトから再ビルドしてください）" }
