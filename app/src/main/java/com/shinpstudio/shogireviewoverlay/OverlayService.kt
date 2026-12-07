@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
@@ -80,6 +81,9 @@ class OverlayService : Service() {
             fun geometry(upper:Boolean)=BoardRect.fromViewport(OverlaySettings.handFrame(owner,upper),xy[0],xy[1],view.width,view.height,screenWidth,screenHeight)
             return geometry(true) to geometry(false)
         }
+
+        internal fun probeOverlay(boardOnScreen: RectF): ((Int, Int) -> Int)? =
+            (running?.overlayView as? CandidateOverlayView)?.probeOverlay(boardOnScreen)
 
         // Capture callbacks may only update an existing overlay. They must
         // never start a stopped service or recreate a window after Exit.
@@ -195,6 +199,16 @@ class OverlayService : Service() {
         uncertainDy = 0
     }
 
+    private fun readDiagnostics(intent: Intent) {
+        uncertainSquares = intent.getIntArrayExtra("uncertain_squares") ?: intArrayOf()
+        uncertainDx = intent.getIntExtra("uncertain_dx", 0)
+        uncertainDy = intent.getIntExtra("uncertain_dy", 0)
+        recognizedPieces = intent.getStringArrayListExtra("recognized_pieces").orEmpty()
+        handCrops = intent.getStringArrayListExtra("hand_crops").orEmpty().mapNotNull { HandCropBox.decode(it) }
+        recognizedDx = uncertainDx
+        recognizedDy = uncertainDy
+    }
+
     private fun handleAction(intent: Intent?) {
         if (closing) return
         when (intent?.action) {
@@ -248,17 +262,12 @@ class OverlayService : Service() {
                 values = emptyList()
                 clearUncertainSquares()
                 if (!calibrating) {
-                    uncertainSquares = intent.getIntArrayExtra("uncertain_squares") ?: intArrayOf()
-                    uncertainDx = intent.getIntExtra("uncertain_dx", 0)
-                    uncertainDy = intent.getIntExtra("uncertain_dy", 0)
-                    recognizedPieces = intent.getStringArrayListExtra("recognized_pieces").orEmpty()
-                    handCrops = intent.getStringArrayListExtra("hand_crops").orEmpty().mapNotNull { HandCropBox.decode(it) }
-                    recognizedDx = uncertainDx
-                    recognizedDy = uncertainDy
+                    readDiagnostics(intent)
                     showPassive()
                 }
             }
             ACTION_UPDATE -> {
+                if (intent.hasExtra("recognized_pieces")) readDiagnostics(intent)
                 clearUncertainSquares()
                 val usi = intent.getStringArrayListExtra("moves").orEmpty()
                 val labels = intent.getStringArrayListExtra("labels").orEmpty()

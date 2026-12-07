@@ -205,14 +205,15 @@ class ReviewCaptureService : Service() {
         }
     }
 
-    private fun probeBoard(image: Image, geometry: BoardRect?): QuestAutoReview.Frame? {
+    private fun probeBoard(image: Image, geometry: BoardRect?, withOverlay: Boolean = false): QuestAutoReview.Frame? {
         val rect = geometry?.pixels(image.width, image.height) ?: return null
         if (rect.left < 0 || rect.top < 0 || rect.right > image.width || rect.bottom > image.height)
             return null
         val plane = image.planes[0]
         val bytes = plane.buffer
         val base = bytes.position()
-        return QuestAutoReview.read(rect.left, rect.top, rect.right, rect.bottom) { x, y ->
+        val overlay = if (withOverlay) OverlayService.probeOverlay(rect) else null
+        return QuestAutoReview.read(rect.left, rect.top, rect.right, rect.bottom, overlay) { x, y ->
             val at = base + y * plane.rowStride + x * plane.pixelStride
             ((bytes.get(at).toInt() and 255) shl 16) or
                 ((bytes.get(at + 1).toInt() and 255) shl 8) or (bytes.get(at + 2).toInt() and 255)
@@ -242,8 +243,10 @@ class ReviewCaptureService : Service() {
         }
         if (frame == null) return
         pendingPublication?.let { (ticket, publish) ->
-            pendingPublication = null
-            if (valid(ticket) && ticket.frame.matches(frame)) publish()
+            if (valid(ticket) && ticket.frame.matches(frame)) {
+                pendingPublication = null
+                publish()
+            }
         }
         if (busy.get()) return
         val ticket = autoFollow.takeStable(now) ?: return
@@ -269,7 +272,7 @@ class ReviewCaptureService : Service() {
         }
         if (request.probe) {
             val frame = try {
-                probeBoard(image, OverlayService.captureBoard(image.width, image.height))
+                probeBoard(image, OverlayService.captureBoard(image.width, image.height), withOverlay = true)
             } catch (e: Exception) {
                 Log.w("ShogiOverlay", "Quest board probe failed", e)
                 null
@@ -476,12 +479,13 @@ class ReviewCaptureService : Service() {
                 },
                 legalMoves = legalMoves
             )
-            val updated = resultIntent(values, false)
+            val updated = resultIntent(values, false).apply {
+                if (ticket != null) putExtras(diagnostics)
+            }
             if (!valid(ticket) || OverlayService.isCalibrating()) return
             lastState = position
             val publish: () -> Unit = {
                 OverlaySettings.saveAlignment(this, state.offsetX, state.offsetY)
-                if (ticket != null) sendOverlay(diagnostics, ticket)
                 sendOverlay(updated, ticket)
                 prefs.edit().putString("last_auto_sfen", sfen).apply()
                 status("認識・探索成功: " + values.joinToString { it.label })
