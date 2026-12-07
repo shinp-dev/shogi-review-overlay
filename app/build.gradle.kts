@@ -12,11 +12,12 @@ android {
         applicationId = "com.shinpstudio.shogireviewoverlay"
         minSdk = 29
         targetSdk = 35
-        versionCode = 19
-        versionName = "0.4.15-dnn"
+        versionCode = 20
+        versionName = "0.4.16-book"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+    sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/reviewBook/assets"))
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -59,5 +60,24 @@ tasks.configureEach {
         (name.startsWith("merge") && (name.endsWith("JniLibFolders") ||
             name.endsWith("NativeLibs")))) {
         dependsOn(verifyYaneuraOu)
+    }
+}
+
+ // The opening book is prepared at build time, never downloaded on a device.
+val reviewBookAssets = layout.buildDirectory.dir("generated/reviewBook/assets")
+val prepareReviewBook = tasks.register<Exec>("prepareReviewBook") {
+    group = "build"
+    description = "Prepare the pinned, verified opening book for every APK"
+    val prepare = rootProject.file("tools/prepare_review_book.py")
+    val converter = rootProject.file("tools/convert_review_book.py")
+    inputs.files(prepare, converter)
+    outputs.dir(reviewBookAssets)
+    workingDir(rootProject.projectDir)
+    val python = providers.environmentVariable("SHOGI_BOOK_PYTHON").orElse("python")
+    commandLine(python.get(), prepare.absolutePath, reviewBookAssets.get().asFile.absolutePath)
+}
+tasks.configureEach {
+    if (name == "preBuild" || (name.startsWith("merge") && name.endsWith("Assets"))) {
+        dependsOn(prepareReviewBook)
     }
 }

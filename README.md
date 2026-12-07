@@ -26,6 +26,7 @@
 詳しくは docs/ENGINE.md と docs/RECOGNITION.md を参照。
 
 ## ビルド
+定跡BOOK同梱のため Python 3.9 以降と 7-Zip も必要です。初回ビルド時に固定版の公式定跡を取得・検証・変換し、APKに含めます（端末でのダウンロードは不要）。詳しくは [定跡BOOK](docs/REVIEW_BOOK.md)。
 JDK 17・Git・Android SDK API 35 が必要です。Windows/Linuxとも Gradle Wrapper (8.9) でビルドできます。Android SDKの利用許諾は事前に済ませてください。やねうら王のARM64実行ファイル・対応ソース・認識モデルはGit管理下に同梱済みです。Gradleは同梱バイナリをSHA-256で検証してAPKに格納します。NDK、上流からのエンジン取得、ネイティブコンパイル、GitHub Actionsは通常ビルドに不要です。
 
 Windowsで実機にインストール:
