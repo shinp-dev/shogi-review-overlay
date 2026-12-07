@@ -11,9 +11,11 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.View
+import android.view.WindowManager
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 data class OverlayCandidate(val move: ShogiMove, val label: String, val score: Int)
@@ -342,10 +344,15 @@ class CandidateOverlayView(context: Context) : View(context) {
         }
         val left = location[0] + area.left
         val top = location[1] + area.top
+        val windowAlpha = (layoutParams as? WindowManager.LayoutParams)?.alpha ?: 1f
         return { x, y ->
             val px = x - left
             val py = y - top
-            if (px in 0 until bitmap.width && py in 0 until bitmap.height) bitmap.getPixel(px, py) else 0
+            if (px in 0 until bitmap.width && py in 0 until bitmap.height) {
+                val pixel = bitmap.getPixel(px, py)
+                val alpha = ((pixel ushr 24) * windowAlpha).roundToInt()
+                (alpha shl 24) or (pixel and 0x00FFFFFF)
+            } else 0
         }
     }
 

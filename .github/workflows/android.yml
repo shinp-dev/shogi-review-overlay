@@ -38,13 +38,13 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools'
-      - name: Android SDK 35 (Linux)
+      - name: Android SDK 37 (Linux)
         if: runner.os == 'Linux'
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
-      - name: Android SDK 35 (Windows)
+        run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
+      - name: Android SDK 37 (Windows)
         if: runner.os == 'Windows'
         shell: cmd
-        run: sdkmanager.bat "platforms;android-35" "build-tools;35.0.0"
+        run: sdkmanager.bat "platforms;android-37.0" "build-tools;36.0.0"
       - name: Build and test fresh checkout (Linux)
         if: runner.os == 'Linux'
         run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest

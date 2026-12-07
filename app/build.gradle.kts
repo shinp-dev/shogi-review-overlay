@@ -3,11 +3,10 @@ import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 android {
     namespace = "com.shinpstudio.shogireviewoverlay"
-    compileSdk = 35
+    compileSdk = 37
     defaultConfig {
         applicationId = "com.shinpstudio.shogireviewoverlay"
         minSdk = 29
@@ -28,7 +27,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")

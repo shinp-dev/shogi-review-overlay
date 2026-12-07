@@ -36,6 +36,7 @@ class OverlayService : Service() {
         const val ACTION_START_REVIEW = "overlay.START_REVIEW"
         const val ACTION_PREPARE_CAPTURE = "overlay.PREPARE_CAPTURE"
         const val ACTION_FINISH_CAPTURE = "overlay.FINISH_CAPTURE"
+        const val ACTION_CAPTURE_AVAILABILITY = "overlay.CAPTURE_AVAILABILITY"
         const val ACTION_CLEAR = "overlay.CLEAR"
         const val ACTION_TEST = "overlay.TEST"
         private const val NOTIFICATION_ID = 310
@@ -115,6 +116,7 @@ class OverlayService : Service() {
     private var adjustButton: Button? = null
     private var resultVisibilityButton: Button? = null
     private var annotationsVisible = true
+    private var captureAvailable = true
     private var analyzeButton: Button? = null
     private var analyzeDownButton: Button? = null
     private var recognizedPieces: List<String> = emptyList()
@@ -239,8 +241,17 @@ class OverlayService : Service() {
                 if (!calibrating) showPassive()
                 controls?.visibility = View.VISIBLE
             }
+            ACTION_CAPTURE_AVAILABILITY -> {
+                captureAvailable = intent.getBooleanExtra("available", false)
+                values = emptyList()
+                clearRecognizedPieces()
+                clearUncertainSquares()
+                setStatus(intent.getStringExtra("message").orEmpty())
+                if (!calibrating) showPassive()
+            }
             ACTION_START_REVIEW -> {
                 annotationsVisible = true
+                captureAvailable = !ReviewProjection.appWindowOnly
                 clearRecognizedPieces()
                 clearUncertainSquares()
                 values = emptyList()
@@ -250,6 +261,7 @@ class OverlayService : Service() {
             }
             ACTION_TEST -> {
                 annotationsVisible = true
+                captureAvailable = true
                 clearRecognizedPieces()
                 clearUncertainSquares()
                 values = emptyList() // Display test must be independent of stale engine candidates.
@@ -415,7 +427,7 @@ class OverlayService : Service() {
         resultVisibilityButton = addButton("非表示", fixedWidthLabel = "非表示", minWidthDp = 48) {
             if (!calibrating) {
                 annotationsVisible = !annotationsVisible
-                (overlayView as? CandidateOverlayView)?.setOverlayVisible(annotationsVisible)
+                (overlayView as? CandidateOverlayView)?.setOverlayVisible(annotationsVisible && captureAvailable)
                 refreshScanControls()
             }
         }
@@ -567,7 +579,7 @@ class OverlayService : Service() {
             // Reuse the same window. Recreating a fullscreen application
             // overlay every 4.5 seconds causes flicker and can lose the
             // window when Android briefly suspends our background service.
-            existing.setOverlayVisible(annotationsVisible)
+            existing.setOverlayVisible(annotationsVisible && captureAvailable)
             existing.setCandidates(values)
             existing.setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             existing.setHandCrops(handCrops)
@@ -580,7 +592,7 @@ class OverlayService : Service() {
         }
         clearView()
         val view = CandidateOverlayView(this).apply {
-            setOverlayVisible(annotationsVisible)
+            setOverlayVisible(annotationsVisible && captureAvailable)
             setCandidates(values)
             setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             setHandCrops(handCrops)
