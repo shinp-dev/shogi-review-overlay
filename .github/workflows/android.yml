@@ -17,6 +17,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Verify compact opening-book conversion
+        run: python tools/test_convert_review_book.py
       - name: Install 7-Zip (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y p7zip-full
@@ -70,16 +72,13 @@ jobs:
           python - <<'PY'
           from pathlib import Path
           from zipfile import ZipFile
-          import hashlib, sqlite3, tempfile
+          import subprocess, sys, tempfile
           with ZipFile("app/build/outputs/apk/debug/app-debug.apk") as apk, tempfile.TemporaryDirectory() as folder:
-              name = "assets/review-book-v1.sqlite"
-              assert apk.getinfo(name).file_size > 1000000
+              name = "assets/review-book-v2.sqlite"
+              assert apk.getinfo(name).file_size < 600 * 1024 * 1024
               assert b"MIT License" in apk.read("assets/review-book-license.txt")
               db = Path(apk.extract(name, folder))
-              with sqlite3.connect(db) as conn:
-                  assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
-                  assert conn.execute("SELECT count(*) FROM book").fetchone()[0] >= 2000000
-                  assert conn.execute("SELECT 1 FROM book WHERE position=? LIMIT 1", ("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b -",)).fetchone()
+              subprocess.run([sys.executable, "tools/convert_review_book.py", "--verify", str(db)], check=True)
           PY
       - uses: actions/upload-artifact@v4
         if: success()

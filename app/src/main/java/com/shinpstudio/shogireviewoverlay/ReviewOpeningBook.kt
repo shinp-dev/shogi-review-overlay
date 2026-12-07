@@ -4,10 +4,21 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.util.Log
 import java.io.File
+import java.nio.ByteBuffer
 
 /** Read-only, indexed opening-book lookup for review positions. No network or engine startup. */
 internal object ReviewOpeningBook {
-    const val FILE_NAME = "review-book-v1.sqlite"
+    const val FILE_NAME = "review-book-v2.sqlite"
+    internal fun decodeMove(code: Int): String? {
+        val origin = code ushr 8
+        val target = (code ushr 1) and 127
+        val promotes = code and 1 != 0
+        if (origin >= 88 || target >= 81 || (origin >= 81 && promotes)) return null
+        fun square(n: Int): String = "${n / 9 + 1}${'a' + n % 9}"
+        val from = if (origin < 81) square(origin) else "${"PLNSGBR"[origin - 81]}*"
+        return from + square(target) + if (promotes) "+" else ""
+    }
+
     private var checkedAsset = false
 
     @Synchronized
@@ -73,14 +84,18 @@ internal object ReviewOpeningBook {
                 val sfen = ReviewStateTracker.format(position)
                 for (flipped in listOf(false, true)) {
                     val lookupKey = if (flipped) flippedKey(sfen) else key(sfen)
-                    db.rawQuery(
-                        "SELECT move, score FROM book WHERE position = ? ORDER BY score DESC, depth DESC, move ASC",
-                        arrayOf(lookupKey)
-                    ).use { cursor ->
-                        while (cursor.moveToNext() && result.size < count.coerceIn(1, 3)) {
-                            val usi = cursor.getString(0)
-                            val move = legal[if (flipped) flippedMove(usi) else usi] ?: continue
-                            result += Candidate(move, cursor.getInt(1), "定跡 " + move.japanese(position))
+                    db.rawQuery("SELECT moves FROM book WHERE position = ?", arrayOf(lookupKey)).use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val bytes = ByteBuffer.wrap(cursor.getBlob(0))
+                            check(bytes.remaining() % 8 == 0) { "Invalid opening book record size" }
+                            while (bytes.remaining() >= 8 && result.size < count.coerceIn(1, 3)) {
+                                val code = bytes.short.toInt() and 0xffff
+                                val score = bytes.short.toInt()
+                                bytes.int // depth was used to order the candidates at build time
+                                val usi = decodeMove(code) ?: continue
+                                val move = legal[if (flipped) flippedMove(usi) else usi] ?: continue
+                                result += Candidate(move, score, "定跡 " + move.japanese(position))
+                            }
                         }
                     }
                     if (result.isNotEmpty()) break

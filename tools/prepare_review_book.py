@@ -4,13 +4,12 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import urllib.request
 
-from convert_review_book import convert
+from convert_review_book import convert, verify
 
 URL = "https://github.com/yaneurao/YaneuraOu/releases/download/new_petabook233/new_petabook_20250505c.7z"
 SHA256 = "158a891fcb685af65a7d633541b5af57eb085422ff26372d53f6d92158031fb3"
@@ -84,24 +83,18 @@ def main(out):
                         sources.append(p)
         if len(sources) != 1:
             raise RuntimeError("Expected exactly one DB2016 book file")
-        db = temp / "review-book-v1.sqlite"
+        db = temp / "review-book-v2.sqlite"
         convert(sources[0], db)
-        with sqlite3.connect(db) as conn:
-            rows = conn.execute("SELECT count(*) FROM book").fetchone()[0]
-            if rows < 2000000:
-                raise RuntimeError(f"Opening book appears incomplete: {rows} move records")
-            initial = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b -"
-            if not conn.execute("SELECT 1 FROM book WHERE position = ? LIMIT 1", (initial,)).fetchone():
-                raise RuntimeError("Opening book does not contain the initial position")
+        verify(db)
         # Keep the previous valid asset until the replacement is ready.
-        shutil.copyfile(db, out / "review-book-v1.sqlite.tmp")
-        (out / "review-book-v1.sqlite.tmp").replace(out / "review-book-v1.sqlite")
+        shutil.copyfile(db, out / "review-book-v2.sqlite.tmp")
+        (out / "review-book-v2.sqlite.tmp").replace(out / "review-book-v2.sqlite")
         notice = NOTICE
         for p in temp.rglob("*"):
             if p.is_file() and p.name.lower().startswith(("license", "licence", "copyright")):
                 notice += "\n\nUpstream file " + p.name + ":\n" + p.read_text(encoding="utf-8", errors="replace")
         (out / "review-book-license.txt").write_text(notice, encoding="utf-8")
-        print(f"Packaged opening book: {rows} records, {(out / 'review-book-v1.sqlite').stat().st_size} bytes")
+        print(f"Packaged opening book: {(out / 'review-book-v2.sqlite').stat().st_size} bytes")
 
 if __name__ == "__main__":
     main(sys.argv[1])

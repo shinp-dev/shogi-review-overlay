@@ -20,4 +20,10 @@ class ReviewOpeningBookTest {
         assertEquals("P*7g", ReviewOpeningBook.flippedMove("P*3c"))
         assertEquals("8h8i+", ReviewOpeningBook.flippedMove("2b2a+"))
     }
+    @Test fun compactMoveDecodesNormalPromotionAndDrop() {
+        assertEquals("7g7f", ReviewOpeningBook.decodeMove((60 shl 8) or (59 shl 1)))
+        assertEquals("2b3c+", ReviewOpeningBook.decodeMove((10 shl 8) or (20 shl 1) or 1))
+        assertEquals("R*5e", ReviewOpeningBook.decodeMove((87 shl 8) or (40 shl 1)))
+        assertEquals(null, ReviewOpeningBook.decodeMove((87 shl 8) or (40 shl 1) or 1))
+    }
 }
