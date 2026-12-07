@@ -1,3 +1,4 @@
+from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
@@ -29,9 +30,9 @@ class CompactBookTest(unittest.TestCase):
                 for index, (pos, move, score, depth) in enumerate(moves):
                     print(f"sfen {pos} {index + 1}\n{move} none {score} {depth} 1", file=file)
             convert(source, target)
-            with sqlite3.connect(target) as db:
+            with closing(sqlite3.connect(target)) as db:
                 compact = db.execute("SELECT position,moves FROM book ORDER BY position").fetchall()
-            with sqlite3.connect(":memory:") as db:
+            with closing(sqlite3.connect(":memory:")) as db:
                 db.execute("CREATE TABLE old(position,move,score,depth,PRIMARY KEY(position,move))")
                 db.executemany(
                     """INSERT INTO old VALUES(?,?,?,?) ON CONFLICT(position,move) DO UPDATE
