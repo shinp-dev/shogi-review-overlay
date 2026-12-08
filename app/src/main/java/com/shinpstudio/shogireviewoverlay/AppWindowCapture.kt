@@ -1,0 +1,114 @@
+package com.shinpstudio.shogireviewoverlay
+
+import android.graphics.PixelFormat
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.os.Handler
+
+/** Owns only the selected application's frames. All callers run on the capture handler. */
+internal class AppWindowCapture(
+    private val display: VirtualDisplay,
+    private val handler: Handler,
+    private val density: Int,
+    private val displaySize: () -> Size,
+    private val onAvailabilityChanged: (Availability) -> Unit,
+    private val onFrame: () -> Unit,
+) : AutoCloseable {
+    data class Size(val width: Int, val height: Int)
+
+    enum class Availability {
+        WAITING, HIDDEN, WINDOWED, READY;
+
+        companion object {
+            fun forWindow(window: Size?, screen: Size, visible: Boolean): Availability =
+                when {
+                    window == null -> WAITING
+                    !visible -> HIDDEN
+                    window != screen -> WINDOWED
+                    else -> READY
+                }
+        }
+    }
+
+    private var visible = false
+    private var window: Size? = null
+    private var surfaceSize = displaySize()
+    private var reader = createReader(surfaceSize)
+    var availability = Availability.WAITING
+        private set
+    var latestFrame: Image? = null
+        private set
+
+    init {
+        try {
+            display.surface = reader.surface
+        } catch (error: Exception) {
+            reader.close()
+            throw error
+        }
+    }
+
+    fun onResize(width: Int, height: Int) {
+        window = Size(width, height)
+        reconcile()
+    }
+
+    fun onVisibilityChanged(isVisible: Boolean) {
+        visible = isVisible
+        reconcile()
+    }
+
+    private fun reconcile() {
+        val screen = displaySize()
+        val next = Availability.forWindow(window, screen, visible)
+        // Matching sizes are needed to reuse the on-screen board and hand frames.
+        // The projection callback supplies dimensions and cannot locate a split-screen task.
+        val replaceSurface = next == Availability.READY && screen != surfaceSize
+        if (next == availability && !replaceSurface) return
+        releaseFrame()
+        if (replaceSurface) {
+            val replacement = createReader(screen)
+            try {
+                display.surface = null
+                display.resize(screen.width, screen.height, density)
+                display.surface = replacement.surface
+            } catch (error: Exception) {
+                replacement.close()
+                throw error
+            }
+            reader.close()
+            reader = replacement
+            surfaceSize = screen
+        }
+        availability = next
+        onAvailabilityChanged(next)
+    }
+
+    private fun createReader(size: Size): ImageReader =
+        ImageReader.newInstance(size.width, size.height, PixelFormat.RGBA_8888, 3).apply {
+            // One image can be retained for a static review board. Two more slots
+            // let acquireLatestImage discard older buffers.
+            setOnImageAvailableListener({ source ->
+                if (source !== reader) return@setOnImageAvailableListener
+                val frame = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+                if (availability != Availability.READY) {
+                    frame.close()
+                    return@setOnImageAvailableListener
+                }
+                releaseFrame()
+                latestFrame = frame
+                onFrame()
+            }, handler)
+        }
+
+    private fun releaseFrame() {
+        latestFrame?.close()
+        latestFrame = null
+    }
+
+    override fun close() {
+        releaseFrame()
+        reader.close()
+    }
+}

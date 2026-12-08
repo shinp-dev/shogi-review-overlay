@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
@@ -35,6 +36,7 @@ class OverlayService : Service() {
         const val ACTION_START_REVIEW = "overlay.START_REVIEW"
         const val ACTION_PREPARE_CAPTURE = "overlay.PREPARE_CAPTURE"
         const val ACTION_FINISH_CAPTURE = "overlay.FINISH_CAPTURE"
+        const val ACTION_CAPTURE_AVAILABILITY = "overlay.CAPTURE_AVAILABILITY"
         const val ACTION_CLEAR = "overlay.CLEAR"
         const val ACTION_TEST = "overlay.TEST"
         private const val NOTIFICATION_ID = 310
@@ -81,6 +83,9 @@ class OverlayService : Service() {
             return geometry(true) to geometry(false)
         }
 
+        internal fun probeOverlay(boardOnScreen: RectF): ((Int, Int) -> Int)? =
+            (running?.overlayView as? CandidateOverlayView)?.probeOverlay(boardOnScreen)
+
         // Capture callbacks may only update an existing overlay. They must
         // never start a stopped service or recreate a window after Exit.
         fun deliver(intent: Intent, expectedEpoch: Long = epoch, isCurrent: () -> Boolean = { true }) {
@@ -111,6 +116,7 @@ class OverlayService : Service() {
     private var adjustButton: Button? = null
     private var resultVisibilityButton: Button? = null
     private var annotationsVisible = true
+    private var captureAvailable = true
     private var analyzeButton: Button? = null
     private var analyzeDownButton: Button? = null
     private var recognizedPieces: List<String> = emptyList()
@@ -195,6 +201,16 @@ class OverlayService : Service() {
         uncertainDy = 0
     }
 
+    private fun readDiagnostics(intent: Intent) {
+        uncertainSquares = intent.getIntArrayExtra("uncertain_squares") ?: intArrayOf()
+        uncertainDx = intent.getIntExtra("uncertain_dx", 0)
+        uncertainDy = intent.getIntExtra("uncertain_dy", 0)
+        recognizedPieces = intent.getStringArrayListExtra("recognized_pieces").orEmpty()
+        handCrops = intent.getStringArrayListExtra("hand_crops").orEmpty().mapNotNull { HandCropBox.decode(it) }
+        recognizedDx = uncertainDx
+        recognizedDy = uncertainDy
+    }
+
     private fun handleAction(intent: Intent?) {
         if (closing) return
         when (intent?.action) {
@@ -225,8 +241,17 @@ class OverlayService : Service() {
                 if (!calibrating) showPassive()
                 controls?.visibility = View.VISIBLE
             }
+            ACTION_CAPTURE_AVAILABILITY -> {
+                captureAvailable = intent.getBooleanExtra("available", false)
+                values = emptyList()
+                clearRecognizedPieces()
+                clearUncertainSquares()
+                setStatus(intent.getStringExtra("message").orEmpty())
+                if (!calibrating) showPassive()
+            }
             ACTION_START_REVIEW -> {
                 annotationsVisible = true
+                captureAvailable = !ReviewProjection.appWindowOnly
                 clearRecognizedPieces()
                 clearUncertainSquares()
                 values = emptyList()
@@ -236,6 +261,7 @@ class OverlayService : Service() {
             }
             ACTION_TEST -> {
                 annotationsVisible = true
+                captureAvailable = true
                 clearRecognizedPieces()
                 clearUncertainSquares()
                 values = emptyList() // Display test must be independent of stale engine candidates.
@@ -248,17 +274,12 @@ class OverlayService : Service() {
                 values = emptyList()
                 clearUncertainSquares()
                 if (!calibrating) {
-                    uncertainSquares = intent.getIntArrayExtra("uncertain_squares") ?: intArrayOf()
-                    uncertainDx = intent.getIntExtra("uncertain_dx", 0)
-                    uncertainDy = intent.getIntExtra("uncertain_dy", 0)
-                    recognizedPieces = intent.getStringArrayListExtra("recognized_pieces").orEmpty()
-                    handCrops = intent.getStringArrayListExtra("hand_crops").orEmpty().mapNotNull { HandCropBox.decode(it) }
-                    recognizedDx = uncertainDx
-                    recognizedDy = uncertainDy
+                    readDiagnostics(intent)
                     showPassive()
                 }
             }
             ACTION_UPDATE -> {
+                if (intent.hasExtra("recognized_pieces")) readDiagnostics(intent)
                 clearUncertainSquares()
                 val usi = intent.getStringArrayListExtra("moves").orEmpty()
                 val labels = intent.getStringArrayListExtra("labels").orEmpty()
@@ -406,7 +427,7 @@ class OverlayService : Service() {
         resultVisibilityButton = addButton("非表示", fixedWidthLabel = "非表示", minWidthDp = 48) {
             if (!calibrating) {
                 annotationsVisible = !annotationsVisible
-                (overlayView as? CandidateOverlayView)?.setOverlayVisible(annotationsVisible)
+                (overlayView as? CandidateOverlayView)?.setOverlayVisible(annotationsVisible && captureAvailable)
                 refreshScanControls()
             }
         }
@@ -558,7 +579,7 @@ class OverlayService : Service() {
             // Reuse the same window. Recreating a fullscreen application
             // overlay every 4.5 seconds causes flicker and can lose the
             // window when Android briefly suspends our background service.
-            existing.setOverlayVisible(annotationsVisible)
+            existing.setOverlayVisible(annotationsVisible && captureAvailable)
             existing.setCandidates(values)
             existing.setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             existing.setHandCrops(handCrops)
@@ -571,7 +592,7 @@ class OverlayService : Service() {
         }
         clearView()
         val view = CandidateOverlayView(this).apply {
-            setOverlayVisible(annotationsVisible)
+            setOverlayVisible(annotationsVisible && captureAvailable)
             setCandidates(values)
             setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             setHandCrops(handCrops)

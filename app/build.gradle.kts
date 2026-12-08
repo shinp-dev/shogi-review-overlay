@@ -3,11 +3,13 @@ import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
+
+val reviewBookAssets = layout.buildDirectory.dir("generated/reviewBook/assets")
+
 android {
     namespace = "com.shinpstudio.shogireviewoverlay"
-    compileSdk = 35
+    compileSdk = 37
     defaultConfig {
         applicationId = "com.shinpstudio.shogireviewoverlay"
         minSdk = 29
@@ -17,7 +19,7 @@ android {
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
-    sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/reviewBook/assets"))
+    sourceSets.getByName("main").assets.directories.add(reviewBookAssets.get().asFile.absolutePath)
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -28,7 +30,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
@@ -63,8 +64,7 @@ tasks.configureEach {
     }
 }
 
- // The opening book is prepared at build time, never downloaded on a device.
-val reviewBookAssets = layout.buildDirectory.dir("generated/reviewBook/assets")
+// The opening book is prepared at build time, never downloaded on a device.
 val prepareReviewBook = tasks.register<Exec>("prepareReviewBook") {
     group = "build"
     description = "Prepare the pinned, verified opening book for every APK"

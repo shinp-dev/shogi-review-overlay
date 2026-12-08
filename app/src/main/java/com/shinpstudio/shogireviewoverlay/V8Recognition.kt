@@ -94,6 +94,13 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         val t=(c.t+(d.y-d.h/2)*c.h).roundToInt().coerceIn(c.t,c.b);val b=(c.t+(d.y+d.h/2)*c.h).roundToInt().coerceIn(c.t,c.b)
         return if(l<r && t<b)HandCropBox(l,t,r,b,kind,label)else null
     }
+    private fun deduplicateQuestHand(pieces: List<List<D>>): List<List<D>> =
+        pieces.map { side ->
+            QuestHandPieceDeduplication.suppress(side) { d ->
+                QuestHandPieceDeduplication.Box(d.k, d.x, d.y, d.w, d.h, d.score)
+            }
+        }
+
     private fun readCounts(pieces:List<D>,digits:List<D>):List<Int> {
         val assigned=List(pieces.size){mutableListOf<D>()}
         for(d in digits){val matches=pieces.mapIndexedNotNull{idx,p ->
@@ -268,7 +275,7 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             val older by lazy(LazyThreadSafetyMode.NONE) { digits(digitNet) }
             val firstDigits = newer ?: older
             if (quest) {
-                val handInk = runCatching { readQuestHandInk(handPixels,original,bc) }.getOrNull()
+                val handInk = runCatching { deduplicateQuestHand(readQuestHandInk(handPixels,original,bc)) }.getOrNull()
                 if (handInk != null) {
                     // Reuse the original digit network and whole-position validation.
                     // If classification, assignment or inventory fails, the old hand
@@ -286,7 +293,8 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             }
 
             val ph = execute(handNet,V8ImageInput.hands(strips,320,48),longArrayOf(2,3,48,320))
-            val pieces = List(2) { decode(ph[0],ph[1],it,7,320,48,keepAlternatives=quest) }
+            val decodedPieces = List(2) { decode(ph[0],ph[1],it,7,320,48,keepAlternatives=quest) }
+            val pieces = if (quest) deduplicateQuestHand(decodedPieces) else decodedPieces
             val main = handCandidate(initial,original,pieces,firstDigits,turn,start,
                 if (primary != null) "・盤面CNN" else "")
             if (!quest || main.sfen != null) return main
@@ -332,4 +340,28 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
         }
     }
     override fun close(){models.asReversed().forEach{it.close()};models.clear()}
+}
+
+/** Suppress only same-kind boxes centered on the same physical piece in one tray. */
+internal object QuestHandPieceDeduplication {
+    data class Box(val kind: Int, val x: Float, val y: Float, val w: Float, val h: Float, val score: Float)
+
+    fun <T> suppress(pieces: List<T>, box: (T) -> Box): List<T> {
+        val boxes = pieces.map(box)
+        if (boxes.map { it.kind }.distinct().size == boxes.size) return pieces
+        val kept = mutableListOf<Int>()
+        for (i in boxes.indices.sortedByDescending { boxes[it].score }) {
+            if (kept.none { duplicate(boxes[it], boxes[i]) }) kept += i
+        }
+        return kept.sorted().map { pieces[it] }
+    }
+
+    private fun duplicate(a: Box, b: Box): Boolean {
+        if (a.kind != b.kind || a.w <= 0f || a.h <= 0f || b.w <= 0f || b.h <= 0f) return false
+        if (abs(a.x - b.x) > min(a.w, b.w) * .22f ||
+            abs(a.y - b.y) > min(a.h, b.h) * .42f) return false
+        val width = min(a.x + a.w / 2, b.x + b.w / 2) - max(a.x - a.w / 2, b.x - b.w / 2)
+        val height = min(a.y + a.h / 2, b.y + b.h / 2) - max(a.y - a.h / 2, b.y - b.h / 2)
+        return width > 0f && height > 0f && width * height >= .72f * min(a.w * a.h, b.w * b.h)
+    }
 }

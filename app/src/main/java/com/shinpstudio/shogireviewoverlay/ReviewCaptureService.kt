@@ -51,6 +51,7 @@ class ReviewCaptureService : Service() {
     }
 
     private lateinit var reader: ImageReader
+    private var appWindow: AppWindowCapture? = null
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private val main = Handler(Looper.getMainLooper())
@@ -58,13 +59,14 @@ class ReviewCaptureService : Service() {
     private val busy = AtomicBoolean(false)
     @Volatile private var stopped = false
     private var overlayEpoch = 0L
+    @Volatile private var captureRevision = 0L
 
-    private fun valid(ticket: QuestAutoReview.Follow.Ticket?): Boolean =
-        !stopped && overlayEpoch == OverlayService.sessionEpoch() &&
+    private fun valid(ticket: QuestAutoReview.Follow.Ticket?, revision: Long = captureRevision): Boolean =
+        !stopped && overlayEpoch == OverlayService.sessionEpoch() && revision == captureRevision &&
             (ticket == null || (!OverlayService.isCalibrating() && autoFollow.revision == ticket.revision))
 
-    private fun sendOverlay(intent: Intent, ticket: QuestAutoReview.Follow.Ticket? = null) {
-        if (valid(ticket)) OverlayService.deliver(intent, overlayEpoch) { valid(ticket) }
+    private fun sendOverlay(intent: Intent, ticket: QuestAutoReview.Follow.Ticket? = null, revision: Long = captureRevision) {
+        if (valid(ticket, revision)) OverlayService.deliver(intent, overlayEpoch) { valid(ticket, revision) }
     }
     private fun finishScan() {
         busy.set(false)
@@ -78,6 +80,9 @@ class ReviewCaptureService : Service() {
     private var autoReview = false
     private var pendingPublication: Pair<QuestAutoReview.Follow.Ticket, () -> Unit>? = null
     private var wasCalibrating = false
+    private fun captureReady(): Boolean =
+        appWindow?.let { it.availability == AppWindowCapture.Availability.READY } ?: ::reader.isInitialized
+
     private val pulse = object : Runnable {
         override fun run() {
             if (stopped || !autoReview) return
@@ -87,7 +92,7 @@ class ReviewCaptureService : Service() {
                 pendingPublication = null
             }
             wasCalibrating = calibrating
-            if (pendingCapture == null && !calibrating) {
+            if (pendingCapture == null && !calibrating && captureReady()) {
                 val request = CaptureRequest(probe = true)
                 pendingCapture = request
                 attachCapture(request)
@@ -100,12 +105,14 @@ class ReviewCaptureService : Service() {
         val probe: Boolean = false,
         val ticket: QuestAutoReview.Follow.Ticket? = null,
     ) {
+        val revision = captureRevision
         val start = Runnable { attachCapture(this) }
         val timeout = Runnable { grabFrame(this, timedOut = true) }
         var attachedAt = 0L
     }
 
     private var activeTarget: ReviewTarget? = null
+    private var stateRevision = -1L
     private var lastState: ShogiPosition? = null
     private lateinit var recognizer: ShogiScreenRecognizer
     private lateinit var engine: UsiEngine
@@ -152,34 +159,94 @@ class ReviewCaptureService : Service() {
         }
         try {
             val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val token = manager.getMediaProjection(code, data)
+            val token = checkNotNull(manager.getMediaProjection(code, data)) { "画面共有の許可を取得できません" }
             projection = token
             overlayEpoch = OverlayService.sessionEpoch()
             running = this
             token.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() { main.post { stopSelf() } }
+
+                override fun onCapturedContentResize(width: Int, height: Int) {
+                    updateAppWindow { onResize(width, height) }
+                }
+
+                override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                    updateAppWindow { onVisibilityChanged(isVisible) }
+                }
             }, main)
 
-            val metrics = resources.displayMetrics
-            val bounds = if (Build.VERSION.SDK_INT >= 30) {
-                (getSystemService(WINDOW_SERVICE) as WindowManager).maximumWindowMetrics.bounds
-            } else null
-            val w = bounds?.width() ?: metrics.widthPixels
-            val h = bounds?.height() ?: metrics.heightPixels
-            reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-            virtualDisplay = token.createVirtualDisplay(
-                "ShogiReviewCapture", w, h, metrics.densityDpi,
+            val size = displaySize()
+            val density = resources.displayMetrics.densityDpi
+            val display = checkNotNull(token.createVirtualDisplay(
+                "ShogiReviewCapture", size.width, size.height, density,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 null, null, main
-            )
+            ))
+            virtualDisplay = display
             autoReview = OverlaySettings.target(this) == ReviewTarget.SHOGI_QUEST
+            if (ReviewProjection.appWindowOnly) {
+                appWindow = AppWindowCapture(display, main, density, ::displaySize, ::onAppAvailabilityChanged) {
+                    pendingCapture?.let { grabFrame(it) }
+                }
+                saveStatus(appCaptureStatus(AppWindowCapture.Availability.WAITING))
+            } else {
+                reader = ImageReader.newInstance(size.width, size.height, PixelFormat.RGBA_8888, 2)
+                saveStatus(readyStatus())
+            }
             if (autoReview) main.post(pulse)
-            saveStatus(if (autoReview) "最終手のピンクを待っています（手動解析も可）" else "解析ボタンを押してください")
         } catch (exception: Exception) {
             saveStatus("画面取得を開始できません: " + exception.message)
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    private fun displaySize(): AppWindowCapture.Size {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val bounds = (getSystemService(WINDOW_SERVICE) as WindowManager).maximumWindowMetrics.bounds
+            return AppWindowCapture.Size(bounds.width(), bounds.height())
+        }
+        val metrics = resources.displayMetrics
+        return AppWindowCapture.Size(metrics.widthPixels, metrics.heightPixels)
+    }
+
+    private fun updateAppWindow(update: AppWindowCapture.() -> Unit) {
+        if (stopped) return
+        try {
+            appWindow?.update()
+        } catch (error: Exception) {
+            Log.e("ShogiOverlay", "App window capture failed", error)
+            saveStatus("共有アプリの画面取得に失敗: " + error.message)
+            stopSelf()
+        }
+    }
+
+    private fun readyStatus(): String =
+        if (autoReview) "最終手のピンクを待っています（手動解析も可）" else "解析ボタンを押してください"
+
+    private fun appCaptureStatus(availability: AppWindowCapture.Availability): String =
+        when (availability) {
+            AppWindowCapture.Availability.WAITING -> "共有先アプリの表示を待っています"
+            AppWindowCapture.Availability.HIDDEN -> "共有先アプリを開いてください"
+            AppWindowCapture.Availability.WINDOWED -> "共有先アプリを全画面で開いてください"
+            AppWindowCapture.Availability.READY -> readyStatus()
+        }
+
+    private fun onAppAvailabilityChanged(availability: AppWindowCapture.Availability) {
+        captureRevision++
+        autoFollow.reset()
+        pendingPublication = null
+        pendingCapture?.let { request ->
+            endCapture(request)
+            if (!request.probe) finishScan()
+        }
+        val message = appCaptureStatus(availability)
+        OverlaySettings.preferences(this).edit().putString("last_auto_status", message).apply()
+        sendOverlay(Intent(this, OverlayService::class.java).apply {
+            action = OverlayService.ACTION_CAPTURE_AVAILABILITY
+            putExtra("available", availability == AppWindowCapture.Availability.READY)
+            putExtra("message", message)
+        })
     }
 
     private fun reportOverlayFailure(operation: String, error: Exception) {
@@ -205,14 +272,15 @@ class ReviewCaptureService : Service() {
         }
     }
 
-    private fun probeBoard(image: Image, geometry: BoardRect?): QuestAutoReview.Frame? {
+    private fun probeBoard(image: Image, geometry: BoardRect?, withOverlay: Boolean = false): QuestAutoReview.Frame? {
         val rect = geometry?.pixels(image.width, image.height) ?: return null
         if (rect.left < 0 || rect.top < 0 || rect.right > image.width || rect.bottom > image.height)
             return null
         val plane = image.planes[0]
         val bytes = plane.buffer
         val base = bytes.position()
-        return QuestAutoReview.read(rect.left, rect.top, rect.right, rect.bottom) { x, y ->
+        val overlay = if (withOverlay) OverlayService.probeOverlay(rect) else null
+        return QuestAutoReview.read(rect.left, rect.top, rect.right, rect.bottom, overlay) { x, y ->
             val at = base + y * plane.rowStride + x * plane.pixelStride
             ((bytes.get(at).toInt() and 255) shl 16) or
                 ((bytes.get(at + 1).toInt() and 255) shl 8) or (bytes.get(at + 2).toInt() and 255)
@@ -220,11 +288,11 @@ class ReviewCaptureService : Service() {
     }
 
     // Main thread only: coalesce updates and request an immediate fresh probe.
-    private fun queuePublication(ticket: QuestAutoReview.Follow.Ticket, publish: () -> Unit) {
+    private fun queuePublication(ticket: QuestAutoReview.Follow.Ticket, revision: Long, publish: () -> Unit) {
         main.post {
-            if (!valid(ticket)) return@post
+            if (!valid(ticket, revision)) return@post
             pendingPublication = ticket to publish
-            if (pendingCapture == null && !OverlayService.isCalibrating()) {
+            if (pendingCapture == null && !OverlayService.isCalibrating() && captureReady()) {
                 val request = CaptureRequest(probe = true)
                 pendingCapture = request
                 attachCapture(request)
@@ -242,8 +310,10 @@ class ReviewCaptureService : Service() {
         }
         if (frame == null) return
         pendingPublication?.let { (ticket, publish) ->
-            pendingPublication = null
-            if (valid(ticket) && ticket.frame.matches(frame)) publish()
+            if (valid(ticket) && ticket.frame.matches(frame)) {
+                pendingPublication = null
+                publish()
+            }
         }
         if (busy.get()) return
         val ticket = autoFollow.takeStable(now) ?: return
@@ -252,12 +322,14 @@ class ReviewCaptureService : Service() {
 
     private fun grabFrame(request: CaptureRequest, timedOut: Boolean = false) {
         if (pendingCapture !== request) return
-        if (!valid(request.ticket) || OverlayService.isCalibrating()) {
+        if (!valid(request.ticket, request.revision) || OverlayService.isCalibrating()) {
             endCapture(request)
             if (!request.probe) finishScan()
             return
         }
-        val image = try { reader.acquireLatestImage() } catch (_: Exception) { null }
+        val sharedApp = appWindow
+        val image = if (sharedApp != null) sharedApp.latestFrame
+            else try { reader.acquireLatestImage() } catch (_: Exception) { null }
         if (image == null) {
             if (!timedOut) return
             endCapture(request)
@@ -269,12 +341,12 @@ class ReviewCaptureService : Service() {
         }
         if (request.probe) {
             val frame = try {
-                probeBoard(image, OverlayService.captureBoard(image.width, image.height))
+                probeBoard(image, OverlayService.captureBoard(image.width, image.height), withOverlay = sharedApp == null)
             } catch (e: Exception) {
                 Log.w("ShogiOverlay", "Quest board probe failed", e)
                 null
             } finally {
-                image.close()
+                if (sharedApp == null) image.close()
                 endCapture(request)
             }
             observeProbe(frame)
@@ -298,17 +370,20 @@ class ReviewCaptureService : Service() {
             val p = image.planes[0]
             val raw = Bitmap.createBitmap(p.rowStride / p.pixelStride, image.height, Bitmap.Config.ARGB_8888)
             ownedBitmap = raw
-            raw.copyPixelsFromBuffer(p.buffer)
+            // The app-window frame can be reused by later probes on a static board.
+            raw.copyPixelsFromBuffer(p.buffer.duplicate())
             val bitmap = Bitmap.createBitmap(raw, 0, 0, image.width, image.height)
             if (bitmap !== raw) raw.recycle()
             ownedBitmap = bitmap
             val turn = requestedTurn
             work.execute {
                 try {
-                    scan(bitmap, geometry, target, handFrames, turn, request.ticket)
+                    scan(bitmap, geometry, target, handFrames, turn, request.ticket, request.revision)
                 } catch (error: Exception) {
                     Log.e("ShogiOverlay", "Review scan failed", error)
-                    if (request.ticket == null) saveStatus("局面解析に失敗: " + (error.message ?: error.javaClass.simpleName))
+                    if (request.ticket == null && valid(null, request.revision)) {
+                        saveStatus("局面解析に失敗: " + (error.message ?: error.javaClass.simpleName), request.revision)
+                    }
                 } finally {
                     bitmap.recycle()
                     finishScan()
@@ -320,18 +395,27 @@ class ReviewCaptureService : Service() {
             if (request.ticket == null) saveStatus("画面の読み取りに失敗: " + exception.message)
         } finally {
             ownedBitmap?.recycle()
-            image.close()
+            if (sharedApp == null) image.close()
             endCapture(request)
         }
     }
 
     private fun beginCapture(ticket: QuestAutoReview.Follow.Ticket? = null) {
-        if (stopped || projection == null || !::reader.isInitialized || OverlayService.isCalibrating()) {
+        if (stopped || projection == null || OverlayService.isCalibrating()) {
             finishScan()
+            return
+        }
+        if (!captureReady()) {
+            finishScan()
+            if (ticket == null) appWindow?.let { saveStatus(appCaptureStatus(it.availability)) }
             return
         }
         val request = CaptureRequest(ticket = ticket)
         pendingCapture = request
+        if (appWindow != null) {
+            attachCapture(request)
+            return
+        }
         try {
             sendOverlay(Intent(this, OverlayService::class.java).apply {
                 action = OverlayService.ACTION_PREPARE_CAPTURE
@@ -347,12 +431,17 @@ class ReviewCaptureService : Service() {
 
     private fun attachCapture(request: CaptureRequest) {
         if (pendingCapture !== request) return
-        if (!valid(request.ticket) || OverlayService.isCalibrating()) {
+        if (!valid(request.ticket, request.revision) || OverlayService.isCalibrating()) {
             endCapture(request)
             if (!request.probe) finishScan()
             return
         }
         try {
+            if (appWindow != null) {
+                main.postDelayed(request.timeout, if (request.probe) PROBE_TIMEOUT_MS else FRAME_TIMEOUT_MS)
+                grabFrame(request)
+                return
+            }
             // Drain the old queue while the display surface is still detached.
             reader.acquireLatestImage()?.close()
             reader.setOnImageAvailableListener({ grabFrame(request) }, main)
@@ -371,6 +460,7 @@ class ReviewCaptureService : Service() {
         pendingCapture = null
         main.removeCallbacks(request.start)
         main.removeCallbacks(request.timeout)
+        if (appWindow != null) return
         reader.setOnImageAvailableListener(null, null)
         try { virtualDisplay?.surface = null } catch (_: Exception) {}
         if (!request.probe) finishOverlayCapture()
@@ -379,24 +469,29 @@ class ReviewCaptureService : Service() {
     private fun scan(
         bitmap: Bitmap, geometry: BoardRect, capturedTarget: ReviewTarget,
         handFrames: Pair<BoardRect,BoardRect>?, selectedTurn: Side, ticket: QuestAutoReview.Follow.Ticket?,
+        revision: Long,
     ) {
-        if (!valid(ticket) || OverlayService.isCalibrating() ||
+        fun current() = valid(ticket, revision)
+        fun sendResult(intent: Intent) = sendOverlay(intent, ticket, revision)
+
+        if (!current() || OverlayService.isCalibrating() ||
             OverlaySettings.target(this) != capturedTarget) return
         val selected = OverlaySettings.target(this)
-        if (activeTarget != selected) {
-            // Captured state, inventory history, alignment and move count must
-            // never be carried across different review applications.
+        if (activeTarget != selected || stateRevision != revision) {
+            val targetChanged = activeTarget != selected
             activeTarget = selected
+            stateRevision = revision
             lastState = null
             recognizer.clearCache()
-            sendOverlay(Intent(this, OverlayService::class.java).apply {
+            if (targetChanged) sendResult(Intent(this, OverlayService::class.java).apply {
                 action = OverlayService.ACTION_CLEAR
             })
         }
         val prefs = OverlaySettings.preferences(this)
         fun status(text: String) {
-            if (ticket == null) saveStatus(text)
-            else if (valid(ticket)) prefs.edit().putString("last_auto_status", text).apply()
+            if (!current()) return
+            if (ticket == null) saveStatus(text, revision)
+            else prefs.edit().putString("last_auto_status", text).apply()
         }
         val recognitionStarted = SystemClock.elapsedRealtime()
         val state = try {
@@ -409,7 +504,7 @@ class ReviewCaptureService : Service() {
             Log.d("ShogiOverlay", state.message + " " +
                 geometry.pixels(bitmap.width, bitmap.height))
         }
-        if (!valid(ticket)) return
+        if (!current()) return
         status(state.message)
         val inferred = if (ticket == null && state.board != null && lastState != null)
             ReviewStateTracker.resolve(requireNotNull(lastState), state.board) else null
@@ -429,7 +524,7 @@ class ReviewCaptureService : Service() {
                 putStringArrayListExtra("hand_crops", ArrayList(state.handCrops.map { it.encode() }))
                 putStringArrayListExtra("recognized_pieces", ArrayList(state.diagnosticBoard.orEmpty().map { it?.let { p -> recognitionLabel(p) } ?: "" }))
             }
-        if (ticket == null) sendOverlay(diagnostics)
+        if (ticket == null) sendResult(diagnostics)
         if (position == null) {
             status(state.message + "。手番・持ち駒を確定できません")
             return
@@ -448,7 +543,7 @@ class ReviewCaptureService : Service() {
             return
         }
         val sfen = ReviewStateTracker.format(position)
-        if (!valid(ticket)) return
+        if (!current()) return
         val searchStarted = SystemClock.elapsedRealtime()
         fun resultIntent(values: List<Candidate>, provisional: Boolean) =
             Intent(this, OverlayService::class.java).apply {
@@ -464,39 +559,40 @@ class ReviewCaptureService : Service() {
                 sfen, position, OverlaySettings.count(this),
                 prefs.getInt("think_ms", 1200),
                 onProgress = { preview ->
-                    if (valid(ticket) && !OverlayService.isCalibrating()) {
+                    if (current() && !OverlayService.isCalibrating()) {
                         val updated = resultIntent(preview, true)
                         val publish: () -> Unit = {
                             Log.i("ShogiPerf", "preview_ms=${SystemClock.elapsedRealtime() - searchStarted}")
-                            sendOverlay(updated, ticket)
+                            sendResult(updated)
                         }
                         if (ticket == null) publish()
-                        else queuePublication(ticket, publish)
+                        else queuePublication(ticket, revision, publish)
                     }
                 },
                 legalMoves = legalMoves
             )
-            val updated = resultIntent(values, false)
-            if (!valid(ticket) || OverlayService.isCalibrating()) return
+            val updated = resultIntent(values, false).apply {
+                if (ticket != null) putExtras(diagnostics)
+            }
+            if (!current() || OverlayService.isCalibrating()) return
             lastState = position
             val publish: () -> Unit = {
                 OverlaySettings.saveAlignment(this, state.offsetX, state.offsetY)
-                if (ticket != null) sendOverlay(diagnostics, ticket)
-                sendOverlay(updated, ticket)
+                sendResult(updated)
                 prefs.edit().putString("last_auto_sfen", sfen).apply()
                 status("認識・探索成功: " + values.joinToString { it.label })
                 Log.i("ShogiPerf", "final_ms=${SystemClock.elapsedRealtime() - searchStarted}")
             }
             if (ticket == null) publish()
-            else queuePublication(ticket, publish)
+            else queuePublication(ticket, revision, publish)
         } catch (error: Exception) {
-            if (ticket == null) sendOverlay(diagnostics)
+            if (ticket == null) sendResult(diagnostics)
             else main.post {
-                if (valid(ticket)) {
+                if (current()) {
                     pendingPublication = null
-                    sendOverlay(Intent(this, OverlayService::class.java).apply {
+                    sendResult(Intent(this, OverlayService::class.java).apply {
                         action = OverlayService.ACTION_CLEAR
-                    }, ticket)
+                    })
                 }
             }
             status("エンジン解析失敗: " + error.message)
@@ -516,13 +612,13 @@ class ReviewCaptureService : Service() {
         return (if (piece.side == Side.BLACK) "↑" else "↓") + glyph
     }
 
-    private fun saveStatus(text: String) {
-        if (stopped || overlayEpoch != OverlayService.sessionEpoch()) return
+    private fun saveStatus(text: String, revision: Long = captureRevision) {
+        if (!valid(null, revision)) return
         OverlaySettings.preferences(this).edit().putString("last_auto_status", text).apply()
         sendOverlay(Intent(this, OverlayService::class.java).apply {
             action = OverlayService.ACTION_STATUS
             putExtra("message", text)
-        })
+        }, revision = revision)
     }
 
     override fun onDestroy() {
@@ -532,6 +628,7 @@ class ReviewCaptureService : Service() {
         main.removeCallbacksAndMessages(null)
         pendingPublication = null
         virtualDisplay?.release()
+        appWindow?.close()
         projection?.stop()
         if (::reader.isInitialized) reader.close()
         // Release the persistent engine off the UI thread, after any active scan.
@@ -543,9 +640,17 @@ class ReviewCaptureService : Service() {
         OverlayService.deliver(Intent(this, OverlayService::class.java).apply {
             action = OverlayService.ACTION_FINISH_CAPTURE
         }, overlayEpoch) { running == null }
-        if (autoReview) OverlayService.deliver(Intent(this, OverlayService::class.java).apply {
-            action = OverlayService.ACTION_CLEAR
-        }, overlayEpoch) { running == null }
+        if (appWindow != null) {
+            OverlayService.deliver(Intent(this, OverlayService::class.java).apply {
+                action = OverlayService.ACTION_CAPTURE_AVAILABILITY
+                putExtra("available", false)
+                putExtra("message", "画面共有を停止しました")
+            }, overlayEpoch) { running == null }
+        } else if (autoReview) {
+            OverlayService.deliver(Intent(this, OverlayService::class.java).apply {
+                action = OverlayService.ACTION_CLEAR
+            }, overlayEpoch) { running == null }
+        }
         super.onDestroy()
     }
 }

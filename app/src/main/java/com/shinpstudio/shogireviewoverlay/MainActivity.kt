@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.media.projection.MediaProjectionManager
-import android.media.projection.MediaProjectionConfig
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -119,7 +118,12 @@ class MainActivity : Activity() {
         content.addView(text("盤面位置はアプリ別に記憶します。開始後に緑枠が出ます。位置が違う場合だけ画面上の「枠調整」を使ってください。", 13f))
 
         button("解析オーバーレイを開始", prominent = true) { requestReview() }
-        content.addView(text("画面共有を許可して振り返り・観戦画面へ。将棋クエストではピンクの最終手を自動で追います。手動では次に指す駒の向きの「解析」を押してください。", 13f))
+        val sharingGuide = if (ReviewProjection.appWindowOnly) {
+            "共有画面で将棋アプリを選び、全画面で開いてください。"
+        } else {
+            "画面共有を許可して振り返り・観戦画面を開いてください。"
+        }
+        content.addView(text(sharingGuide + "将棋クエストではピンクの最終手を自動で追います。手動では次に指す駒の向きの「解析」を押してください。", 13f))
         status = text(prefs.getString("last_auto_status", "未解析") ?: "未解析", 14f)
         content.addView(status)
         button("すべて停止") {
@@ -329,10 +333,7 @@ class MainActivity : Activity() {
         // One explicit start creates a fresh capture/overlay session.
         OverlayService.stopAll(this)
         val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val captureIntent = if (Build.VERSION.SDK_INT >= 34)
-            manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-        else manager.createScreenCaptureIntent()
-        startActivityForResult(captureIntent, 61)
+        startActivityForResult(ReviewProjection.consentIntent(manager), 61)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

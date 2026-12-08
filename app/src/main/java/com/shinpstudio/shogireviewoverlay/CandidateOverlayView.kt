@@ -1,17 +1,21 @@
 package com.shinpstudio.shogireviewoverlay
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.View
+import android.view.WindowManager
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 data class OverlayCandidate(val move: ShogiMove, val label: String, val score: Int)
@@ -128,6 +132,9 @@ class CandidateOverlayView(context: Context) : View(context) {
     private var diagnostic = false
     private var capturingFrame = false
     private var overlayVisible = true
+    private var probeBitmap: Bitmap? = null
+    private val probeBounds = Rect()
+    private var probeDirty = true
 
     /** Hide every annotation without changing the window or its capture geometry. */
     internal fun setOverlayVisible(visible: Boolean) {
@@ -307,6 +314,55 @@ class CandidateOverlayView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        probeDirty = true
+        drawOverlay(canvas)
+    }
+
+    // Draw into a transparent board-sized bitmap so the probe can account for
+    // annotations at exactly the same coordinates as the visible overlay.
+    internal fun probeOverlay(boardOnScreen: RectF): ((Int, Int) -> Int)? {
+        if (!overlayVisible || capturingFrame) return null
+        val location = IntArray(2)
+        getLocationOnScreen(location)
+        val area = Rect()
+        boardOnScreen.roundOut(area)
+        area.offset(-location[0], -location[1])
+        if (!area.intersect(0, 0, width, height)) return null
+        val bitmap = probeBitmap?.takeIf { it.width == area.width() && it.height == area.height() }
+            ?: Bitmap.createBitmap(area.width(), area.height(), Bitmap.Config.ARGB_8888).also {
+                probeBitmap?.recycle()
+                probeBitmap = it
+                probeDirty = true
+            }
+        if (probeDirty || area != probeBounds) {
+            bitmap.eraseColor(Color.TRANSPARENT)
+            val canvas = Canvas(bitmap)
+            canvas.translate(-area.left.toFloat(), -area.top.toFloat())
+            drawOverlay(canvas)
+            probeBounds.set(area)
+            probeDirty = false
+        }
+        val left = location[0] + area.left
+        val top = location[1] + area.top
+        val windowAlpha = (layoutParams as? WindowManager.LayoutParams)?.alpha ?: 1f
+        return { x, y ->
+            val px = x - left
+            val py = y - top
+            if (px in 0 until bitmap.width && py in 0 until bitmap.height) {
+                val pixel = bitmap.getPixel(px, py)
+                val alpha = ((pixel ushr 24) * windowAlpha).roundToInt()
+                (alpha shl 24) or (pixel and 0x00FFFFFF)
+            } else 0
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        probeBitmap?.recycle()
+        probeBitmap = null
+        super.onDetachedFromWindow()
+    }
+
+    private fun drawOverlay(canvas: Canvas) {
         if (!overlayVisible || width <= 0 || height <= 0) return
         val board = OverlaySettings.displayBoard(context, width, height)
         if (!capturingFrame && candidates.isNotEmpty()) {
