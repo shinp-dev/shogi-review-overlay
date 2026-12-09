@@ -274,21 +274,18 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             val newer = if (quest) runCatching { digits(questDigit) }.getOrNull() else null
             val older by lazy(LazyThreadSafetyMode.NONE) { digits(digitNet) }
             val firstDigits = newer ?: older
-            if (quest) {
-                val handInk = runCatching { deduplicateQuestHand(readQuestHandInk(handPixels,original,bc)) }.getOrNull()
-                if (handInk != null) {
-                    // Reuse the original digit network and whole-position validation.
-                    // If classification, assignment or inventory fails, the old hand
-                    // detector gets exactly the same inputs it used before.
-                    val tag = if (primary != null) "・盤面CNN・持ち駒CNN" else "・持ち駒CNN"
-                    val trial = handCandidate(initial,original,handInk,firstDigits,turn,start,tag,maxHandCount=9)
-                    if (trial.sfen != null) return trial
-                    val previous = if (newer != null) runCatching { older }.getOrNull() else null
-                    if (previous != null && previous != firstDigits) {
-                        val retry = handCandidate(initial,original,handInk,previous,turn,start,
-                            "$tag・枚数再読込",maxHandCount=9)
-                        if (retry.sfen != null) return retry
-                    }
+            val handInk = if (quest) {
+                runCatching { deduplicateQuestHand(readQuestHandInk(handPixels,original,bc)) }.getOrNull()
+            } else null
+            if (handInk != null) {
+                val tag = if (primary != null) "・盤面CNN・持ち駒CNN" else "・持ち駒CNN"
+                val trial = handCandidate(initial,original,handInk,firstDigits,turn,start,tag,maxHandCount=9)
+                if (trial.sfen != null) return trial
+                val previous = if (newer != null) runCatching { older }.getOrNull() else null
+                if (previous != null && previous != firstDigits) {
+                    val retry = handCandidate(initial,original,handInk,previous,turn,start,
+                        "$tag・枚数再読込",maxHandCount=9)
+                    if (retry.sfen != null) return retry
                 }
             }
 
@@ -310,13 +307,21 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
                 resetBoardCache()
                 readBoard(boardNet,boardTensor,3)
             } else initial
+            val digitReadings = listOfNotNull(firstDigits, previousDigits).distinct()
             if (primary != null) {
-                for (counts in listOfNotNull(firstDigits, previousDigits).distinct()) {
+                for (counts in digitReadings) {
+                    // A board glyph error can reject otherwise correct, one-per-slot hand readings.
+                    // Keep those readings available when the independent board model retries.
+                    if (handInk != null) {
+                        val ink = handCandidate(board, original, handInk, counts, turn, start,
+                            "・盤面従来方式・持ち駒CNN", maxHandCount = 9)
+                        if (ink.sfen != null) return ink
+                    }
                     val previous = handCandidate(board,original,pieces,counts,turn,start,"・盤面従来方式")
                     if (previous.sfen != null) return previous
                 }
             }
-            val handsAndDigits = listOfNotNull(firstDigits, previousDigits).mapNotNull { digits ->
+            val handsAndDigits = digitReadings.mapNotNull { digits ->
                 val hands = runCatching {
                     mapOf(Side.WHITE to assign(pieces[0], digits[0]), Side.BLACK to assign(pieces[1], digits[1]))
                 }.getOrNull() ?: return@mapNotNull null
