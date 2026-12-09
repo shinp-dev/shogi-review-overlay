@@ -19,6 +19,12 @@ android {
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+    buildTypes {
+        debug {
+            applicationIdSuffix = ".preview3"
+            versionNameSuffix = "-phone-preview.3"
+        }
+    }
     sourceSets.getByName("main").assets.directories.add(reviewBookAssets.get().asFile.absolutePath)
     packaging {
         jniLibs {
