@@ -47,7 +47,7 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
         if (current?.first == target) return current.second
         v8 = null
         current?.second?.close()
-        return V8Recognition(context, target).also { v8 = target to it }
+        return V8Recognition(context, target, questHands).also { v8 = target to it }
     }
 
     fun recognize(frame: Bitmap, geometry: BoardRect, turn: Side, diagnostic: Boolean = false,

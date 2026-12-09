@@ -244,6 +244,12 @@ internal class QuestHandRecognizer(iconText: String, digitText: String) {
         return result
     }
 
+    /** Read a Quest badge beside an already located hand plate. Coordinates are tray-local. */
+    internal fun readPlateBadge(
+        rgb: V8ImageInput.Rgb, left: Int, top: Int, right: Int, bottom: Int,
+        side: Side, cellW: Float, cellH: Float,
+    ): Int? = count(rgb.pixels, rgb.width, rgb.height, Icon(left, right, top, bottom - 1), side, cellW, cellH)
+
     /** The same color/shape parsing used for the real screenshot test fixtures. */
     internal fun readRedBadgeInRegion(
         pixels: IntArray, w: Int, h: Int, x0: Int, x1: Int, y0: Int, y1: Int,

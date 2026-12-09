@@ -41,6 +41,34 @@ class QuestHandDigitScreenshotTest {
         assertEquals(listOf(4, 5, 7, 8, 9), actual)
     }
 
+    @Test fun recoversUnreadablePawnFiveBesideLanceTwo() {
+        // Only the red-pixel mask from the lower hand tray at move 89 is stored.
+        val source = GZIPInputStream(ByteArrayInputStream(Base64.getDecoder().decode(
+            File("src/test/resources/quest-red-digits-neighboring-52.b64").readText().trim()
+        ))).use { it.readBytes() }
+        val width = 160
+        val height = 80
+        assertEquals(width * height / 8, source.size)
+        val pixels = IntArray(width * height) { i ->
+            val red = (source[i / 8].toInt() and (1 shl (7 - i % 8))) != 0
+            if (red) 0xFFC3231E.toInt() else 0xFF092844.toInt()
+        }
+        val tray = V8ImageInput.Rgb(width, height, pixels)
+        val pawn = recognizer.readPlateBadge(tray, 12, 6, 50, 66, Side.BLACK, 75f, 82f)
+        val lance = recognizer.readPlateBadge(tray, 82, 9, 125, 77, Side.BLACK, 75f, 82f)
+        assertNull(pawn)
+        assertEquals(2, lance)
+
+        val board = Sfen.parse("+R1g5l/3sk1gs1/3ppp3/p1p4P1/7n1/2PPSP1+b1/PP1GP2R1/1S3g2K/LN5N1 b - 1").board
+        val hands = recognizer.reconcileCounts(board, mapOf(
+            Side.WHITE to mapOf(PieceType.PAWN to 1),
+            Side.BLACK to mapOf(PieceType.PAWN to pawn, PieceType.LANCE to lance,
+                PieceType.KNIGHT to 1, PieceType.BISHOP to 1),
+        ))
+        assertEquals(mapOf(PieceType.PAWN to 5, PieceType.LANCE to 2,
+            PieceType.KNIGHT to 1, PieceType.BISHOP to 1), hands?.get(Side.BLACK))
+    }
+
     @Test fun noRedBadgeMeansExactlyOnePiece() {
         val empty = IntArray(60 * 60) { 0xFF092844.toInt() }
         assertEquals(1, recognizer.readRedBadgeInRegion(empty, 60, 60, 0, 60, 0, 60))
