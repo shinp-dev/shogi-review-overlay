@@ -10,7 +10,11 @@ import java.nio.FloatBuffer
 import kotlin.math.*
 
 /** v8 experimental models; screen-up is BLACK, matching the existing overlay. */
-internal class V8Recognition(context: Context, target: ReviewTarget) : AutoCloseable {
+internal class V8Recognition(
+    context: Context,
+    target: ReviewTarget,
+    private val questHands: QuestHandRecognizer,
+) : AutoCloseable {
     private val env = OrtEnvironment.getEnvironment()
     private val models = mutableListOf<OrtSession>()
     private val quest = target == ReviewTarget.SHOGI_QUEST
@@ -214,14 +218,60 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
             }
             val hands = mapOf(Side.WHITE to readHand(0), Side.BLACK to readHand(1))
             require(hands.values.all { h -> h.values.all { it <= maxHandCount } }) { "2桁の枚数は従来方式で確認" }
-            val pos = ShogiPosition(board, turn, hands, 1)
-            require(Side.entries.all { side -> board.count { it?.type == PieceType.KING && it.side == side } == 1 }) { "王の枚数が不正" }
-            require(ReviewStateTracker.inventoryIsValid(pos)) { "駒種別の総枚数が不整合" }
-            val ms = (System.nanoTime() - start) / 1_000_000
-            return BoardRecognition(ReviewStateTracker.format(pos), "DNN v8$suffix: 盤上${occupied}枚・持ち駒${40-occupied}枚・${ms}ms", occupied, board, handCrops = trace)
+            return confirmedCandidate(board, hands, turn, start, suffix, trace)
         } catch (e: Exception) {
             return BoardRecognition(null, "DNN v8 認識未確定: ${e.message}", occupied, diagnosticBoard = board, handCrops = trace)
         }
+    }
+
+    private fun confirmedCandidate(
+        board: List<Piece?>, hands: Map<Side, Map<PieceType, Int>>,
+        turn: Side, start: Long, suffix: String, trace: List<HandCropBox>,
+    ): BoardRecognition {
+        require(Side.entries.all { side -> board.count { it?.type == PieceType.KING && it.side == side } == 1 }) { "王の枚数が不正" }
+        val position = ShogiPosition(board, turn, hands, 1)
+        require(ReviewStateTracker.inventoryIsValid(position)) { "駒種別の総枚数が不整合" }
+        val occupied = board.count { it != null }
+        val ms = (System.nanoTime() - start) / 1_000_000
+        return BoardRecognition(ReviewStateTracker.format(position),
+            "DNN v8$suffix: 盤上${occupied}枚・持ち駒${40-occupied}枚・${ms}ms",
+            occupied, board, handCrops = trace)
+    }
+
+    private fun questBadgeCandidate(
+        boards: List<List<Piece?>>, boardCrop: Crop, crops: List<Crop>,
+        images: List<V8ImageInput.Rgb>, pieces: List<List<D>>, turn: Side, start: Long,
+    ): BoardRecognition? {
+        val observed = mutableMapOf<Side, Map<PieceType, Int?>>()
+        val plateBoxes = mutableListOf<Triple<Side, PieceType, HandCropBox>>()
+        for ((i, side) in listOf(Side.WHITE, Side.BLACK).withIndex()) {
+            val crop = crops[i]
+            val counts = mutableMapOf<PieceType, Int?>()
+            for (piece in pieces[i]) {
+                val type = PieceType.fromSfen(handKinds[piece.k])
+                if (type in counts) return null
+                val box = detectionBox(crop, piece, "counted-piece", "") ?: return null
+                counts[type] = questHands.readPlateBadge(images[i],
+                    box.left - crop.l, box.top - crop.t, box.right - crop.l, box.bottom - crop.t,
+                    side, boardCrop.w / 9f, boardCrop.h / 9f)
+                plateBoxes += Triple(side, type, box)
+            }
+            observed[side] = counts
+        }
+        // The color/shape reader is independent of the digit detector. It can leave
+        // a badge unread, but a recognized count must agree with the inventory.
+        for (board in boards) {
+            val hands = questHands.reconcileCounts(board, observed) ?: continue
+            val trace = crops.map { HandCropBox(it.l, it.t, it.r, it.b, "tray") } +
+                plateBoxes.map { (side, kind, box) ->
+                    box.copy(label = kind.kanji + hands.getValue(side).getValue(kind))
+                }
+            val confirmed = runCatching {
+                confirmedCandidate(board, hands, turn, start, "・持ち駒CNN・赤字再読込", trace)
+            }.getOrNull()
+            if (confirmed != null) return confirmed
+        }
+        return null
     }
 
     private fun handCandidate(board:List<Piece?>,crops:List<Crop>,pieces:List<List<D>>,
@@ -320,6 +370,11 @@ internal class V8Recognition(context: Context, target: ReviewTarget) : AutoClose
                     val previous = handCandidate(board,original,pieces,counts,turn,start,"・盤面従来方式")
                     if (previous.sfen != null) return previous
                 }
+            }
+            if (handInk != null) {
+                val badges = questBadgeCandidate(listOf(initial, board).distinct(), bc, original,
+                    handPixels, handInk, turn, start)
+                if (badges != null) return badges
             }
             val handsAndDigits = digitReadings.mapNotNull { digits ->
                 val hands = runCatching {
