@@ -40,6 +40,11 @@ internal class V8Recognition(
     private val questBoard by lazy(LazyThreadSafetyMode.NONE) { model("board-stroke-jitter") }
     private val cascadeStructure by lazy(LazyThreadSafetyMode.NONE) { model("board-cascade-structure") }
     private val cascadeGlyph by lazy(LazyThreadSafetyMode.NONE) { model("board-cascade-glyph") }
+    private val questBoardTemplates by lazy(LazyThreadSafetyMode.NONE) {
+        PieceTemplateModel.create(listOf(
+            "shogi_quest_templates_v1.txt", "shogi_quest_variants_v1.txt", "shogi_quest_promoted_v1.txt"
+        ).joinToString("\n") { name -> contextAssets.open(name).bufferedReader().use { it.readText() } })
+    }
     private val cascade = QuestCascadeBoard()
     private var cascadeFrame: Triple<Int, Int, Crop>? = null
     fun resetBoardCache() {
@@ -240,7 +245,8 @@ internal class V8Recognition(
 
     private fun questBadgeCandidate(
         boards: List<List<Piece?>>, boardCrop: Crop, crops: List<Crop>,
-        images: List<V8ImageInput.Rgb>, pieces: List<List<D>>, turn: Side, start: Long,
+        images: List<V8ImageInput.Rgb>, pieces: List<List<D>>, boardImage: V8ImageInput.Rgb,
+        turn: Side, start: Long,
     ): BoardRecognition? {
         val observed = mutableMapOf<Side, Map<PieceType, Int?>>()
         val plateBoxes = mutableListOf<Triple<Side, PieceType, HandCropBox>>()
@@ -258,20 +264,39 @@ internal class V8Recognition(
             }
             observed[side] = counts
         }
-        // The color/shape reader is independent of the digit detector. It can leave
-        // a badge unread, but a recognized count must agree with the inventory.
-        for (board in boards) {
-            val hands = questHands.reconcileCounts(board, observed) ?: continue
+        // The color/shape reader counts one badge beside each plate instead of
+        // forwarding competing detector boxes (e.g. two classes for one glyph).
+        fun finish(board: List<Piece?>, hands: Map<Side, Map<PieceType, Int>>, note: String): BoardRecognition? {
             val trace = crops.map { HandCropBox(it.l, it.t, it.r, it.b, "tray") } +
                 plateBoxes.map { (side, kind, box) ->
                     box.copy(label = kind.kanji + hands.getValue(side).getValue(kind))
                 }
-            val confirmed = runCatching {
-                confirmedCandidate(board, hands, turn, start, "・持ち駒CNN・赤字再読込", trace)
-            }.getOrNull()
-            if (confirmed != null) return confirmed
+            return runCatching { confirmedCandidate(board, hands, turn, start, note, trace) }.getOrNull()
         }
-        return null
+        for (board in boards) {
+            val hands = questHands.reconcileCounts(board, observed) ?: continue
+            finish(board, hands, "・持ち駒CNN・赤字再読込")?.let { return it }
+        }
+        // One mixed error can remain after recovering the red counts. The two
+        // board classifiers must disagree on +N/+S, and an independent piece
+        // template must strongly agree before changing any occupied square.
+        if (boards.size != 2 || observed.values.none { hand -> hand.values.any { it != null && it >= 2 } }) return null
+        val primary = boards[0]
+        val comparison = boards[1]
+        val recovery = QuestCellRecovery.uniquePromotedKnightSilver(
+            primary, comparison,
+            corroborate = { square ->
+                val tile = PieceTemplateModel.sample(boardImage.pixels, boardImage.width, boardImage.height,
+                    0f, 0f, boardImage.width.toFloat(), boardImage.height.toFloat(), square)
+                val match = questBoardTemplates.match(tile)
+                match.code?.takeIf { !match.unknown && match.score >= .86 && match.margin >= .10 }
+                    ?.let(PieceTemplateModel::pieceForCode)
+            },
+            reconcile = { questHands.reconcileCounts(it, observed) },
+            turn = turn
+        ) ?: return null
+        return finish(recovery.position.board, recovery.position.hands,
+            "・持ち駒CNN・赤字再読込・${Squares.japanese(recovery.square)}再読込")
     }
 
     private fun handCandidate(board:List<Piece?>,crops:List<Crop>,pieces:List<List<D>>,
@@ -372,8 +397,8 @@ internal class V8Recognition(
                 }
             }
             if (handInk != null) {
-                val badges = questBadgeCandidate(listOf(initial, board).distinct(), bc, original,
-                    handPixels, handInk, turn, start)
+                val badges = runCatching { questBadgeCandidate(listOf(initial, board).distinct(), bc, original,
+                    handPixels, handInk, boardPixels, turn, start) }.getOrNull()
                 if (badges != null) return badges
             }
             val handsAndDigits = digitReadings.mapNotNull { digits ->

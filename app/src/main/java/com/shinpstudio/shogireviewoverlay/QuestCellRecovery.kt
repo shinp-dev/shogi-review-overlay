@@ -21,6 +21,34 @@ internal object QuestCellRecovery {
         return if (squares.isEmpty()) null else Plan(position, missing, squares)
     }
 
+    /**
+     * Recover exactly one independently corroborated +N/+S swap after the
+     * per-plate red badge reader has been tried against both complete boards.
+     * Neither the remaining inventory nor the other board net is sufficient
+     * evidence by itself. If two changes are consistent, accept neither.
+     */
+    fun uniquePromotedKnightSilver(
+        primary: List<Piece?>,
+        comparison: List<Piece?>,
+        turn: Side,
+        corroborate: (Int) -> Piece?,
+        reconcile: (List<Piece?>) -> Map<Side, Map<PieceType, Int>>?
+    ): Recovery? {
+        if (primary.size != 81 || comparison.size != 81) return null
+        return primary.indices.mapNotNull { square ->
+            val old = primary[square] ?: return@mapNotNull null
+            val proposed = comparison[square] ?: return@mapNotNull null
+            if (!old.promoted || !proposed.promoted || old.side != proposed.side) return@mapNotNull null
+            val swaps = (old.type == PieceType.KNIGHT && proposed.type == PieceType.SILVER) ||
+                (old.type == PieceType.SILVER && proposed.type == PieceType.KNIGHT)
+            if (!swaps || corroborate(square) != proposed) return@mapNotNull null
+            val corrected = primary.toMutableList().apply { this[square] = proposed }
+            val hands = reconcile(corrected) ?: return@mapNotNull null
+            val position = ShogiPosition(corrected, turn, hands, 1)
+            if (ReviewStateTracker.inventoryIsValid(position)) Recovery(square, position) else null
+        }.singleOrNull()
+    }
+
     fun unique(plans: List<Plan>, readings: Map<Int, Piece?>): Recovery? {
         val candidates = plans.flatMap { plan ->
             plan.squares.mapNotNull { square ->
