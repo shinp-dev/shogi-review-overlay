@@ -20,10 +20,29 @@ class QuestDigitDeduplicationTest {
         assertEquals(listOf(left, right), suppress(left, right))
     }
 
-    @Test fun differentDigitsAreNotCollapsed() {
+    @Test fun similarlyConfidentLabelsAreNotCollapsed() {
         val three = Detection(3, .1f, .8f, .05f, .4f, .8f)
         val two = three.copy(digit = 2, score = .5f)
         assertEquals(listOf(three, two), suppress(three, two))
+    }
+
+
+    @Test fun weakFourOverlappingSameThreeIsSuppressedAtBothFrameSizes() {
+        val frames = listOf(
+            Detection(3, .04008f, .25000f, .06215f, .50832f, .59931f) to
+                Detection(4, .04711f, .37500f, .04679f, .48997f, .18274f),
+            Detection(3, .04024f, .24548f, .05742f, .47062f, .52623f) to
+                Detection(4, .04795f, .37500f, .04522f, .45465f, .23141f),
+        )
+        for ((three, falseFour) in frames) {
+            assertEquals(listOf(three), suppress(falseFour, three))
+        }
+    }
+
+    @Test fun adjacentDifferentDigitsRemainEvenWhenScoresDiffer() {
+        val left = Detection(1, .1f, .7f, .05f, .4f, .9f)
+        val right = left.copy(digit = 2, x = .12f, score = .2f)
+        assertEquals(listOf(left, right), suppress(left, right))
     }
 
     @Test fun wideFalseBoxDoesNotSuppressOffCenterNeighbor() {
