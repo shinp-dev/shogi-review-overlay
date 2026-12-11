@@ -286,11 +286,15 @@ internal class V8Recognition(
         val recovery = QuestCellRecovery.uniquePromotedKnightSilver(
             primary, comparison,
             corroborate = { square ->
-                val tile = PieceTemplateModel.sample(boardImage.pixels, boardImage.width, boardImage.height,
-                    0f, 0f, boardImage.width.toFloat(), boardImage.height.toFloat(), square)
-                val match = questBoardTemplates.match(tile)
-                match.code?.takeIf { !match.unknown && match.score >= .86 && match.margin >= .10 }
-                    ?.let(PieceTemplateModel::pieceForCode)
+                QuestCellRecovery.stableTemplateMatch(
+                    min(boardImage.width, boardImage.height) / 9f
+                ) { dx, dy ->
+                    val tile = PieceTemplateModel.sample(boardImage.pixels, boardImage.width, boardImage.height,
+                        dx.toFloat(), dy.toFloat(), boardImage.width.toFloat(), boardImage.height.toFloat(), square)
+                    val match = questBoardTemplates.match(tile)
+                    match.code?.takeIf { !match.unknown && match.score >= .86 && match.margin >= .10 }
+                        ?.let(PieceTemplateModel::pieceForCode)
+                }
             },
             reconcile = { questHands.reconcileCounts(it, observed) },
             turn = turn

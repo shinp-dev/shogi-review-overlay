@@ -27,6 +27,28 @@ internal object QuestCellRecovery {
      * Neither the remaining inventory nor the other board net is sufficient
      * evidence by itself. If two changes are consistent, accept neither.
      */
+    /**
+     * Try a bounded translation only for the disputed cell's template. Require
+     * two adjacent, strong readings to agree; conflicting evidence fails closed.
+     * The original board and capture rectangle are never moved.
+     */
+    fun stableTemplateMatch(cellSize: Float, read: (Int, Int) -> Piece?): Piece? {
+        read(0, 0)?.let { return it }
+        val radius = kotlin.math.ceil(cellSize * .045f).toInt().coerceIn(1, 8)
+        val points = mutableSetOf<Pair<Int, Int>>()
+        var seen: Piece? = null
+        var adjacent = false
+        for (dy in -radius..radius) for (dx in -radius..radius) {
+            if (dx == 0 && dy == 0) continue
+            val result = read(dx, dy) ?: continue
+            if (seen != null && seen != result) return null
+            seen = result
+            if ((dx - 1 to dy) in points || (dx to dy - 1) in points) adjacent = true
+            points += dx to dy
+        }
+        return seen?.takeIf { adjacent }
+    }
+
     fun uniquePromotedKnightSilver(
         primary: List<Piece?>,
         comparison: List<Piece?>,

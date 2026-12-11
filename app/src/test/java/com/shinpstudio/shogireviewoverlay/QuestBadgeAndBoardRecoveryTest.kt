@@ -22,6 +22,20 @@ class QuestBadgeAndBoardRecoveryTest {
         this[a] = Piece(PieceType.SILVER, Side.BLACK, true)
         this[b] = Piece(PieceType.SILVER, Side.WHITE, true)
     }
+    @Test fun shiftToleranceNeedsAdjacentAgreementAndRejectsConflict() {
+        val silver = Piece(PieceType.SILVER, Side.BLACK, true)
+        val knight = Piece(PieceType.KNIGHT, Side.BLACK, true)
+        assertEquals(silver, QuestCellRecovery.stableTemplateMatch(100f) { dx, dy ->
+            silver.takeIf { dx in -1..1 && dy == -4 }
+        })
+        assertNull(QuestCellRecovery.stableTemplateMatch(100f) { dx, dy ->
+            silver.takeIf { dx == 0 && dy == -4 }
+        })
+        assertNull(QuestCellRecovery.stableTemplateMatch(100f) { dx, dy ->
+            when { dx in -1..1 && dy == -4 -> silver; dx == 1 && dy == 4 -> knight; else -> null }
+        })
+    }
+
     @Test fun requiresTemplateEvidenceAndRecoversBothHands() {
         assertNull(recognizer.reconcileCounts(primary, badges))
         assertNull(recognizer.reconcileCounts(comparison, badges))
