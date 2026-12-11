@@ -146,6 +146,41 @@ object OverlaySettings {
             .apply()
     }
 
+    private fun presetKey(target: ReviewTarget) = key(target, "frame_presets_v1")
+
+    internal fun framePresets(context: Context): List<FramePreset> {
+        val target = target(context)
+        return preferences(context).getStringSet(presetKey(target), emptySet()).orEmpty()
+            .mapNotNull(FramePreset::decode).sortedBy { it.name }
+    }
+
+    internal fun currentFrames(context: Context, name: String): FramePreset =
+        FramePreset(name, board(context), handFrame(context, true), handFrame(context, false))
+
+    internal fun storeFramePresets(context: Context, presets: List<FramePreset>) {
+        preferences(context).edit()
+            .putStringSet(presetKey(target(context)), presets.map { it.encode() }.toSet())
+            .apply()
+    }
+
+    internal fun applyFramePreset(context: Context, preset: FramePreset) {
+        val target = target(context)
+        val edit = preferences(context).edit()
+        for ((prefix, box) in listOf(
+            "board_" to preset.board, "hand_upper_" to preset.upper, "hand_lower_" to preset.lower
+        )) {
+            edit.putFloat(key(target, prefix + "left"), box.left)
+                .putFloat(key(target, prefix + "top"), box.top)
+                .putFloat(key(target, prefix + "width"), box.width)
+                .putFloat(key(target, prefix + "height"), box.height)
+        }
+        edit.putInt(key(target, "alignment_dx"), 0)
+            .putInt(key(target, "alignment_dy"), 0)
+            .remove("last_auto_sfen")
+            .remove("last_auto_status")
+            .apply()
+    }
+
     fun threads(context: Context): Int =
         UsiEngineOptions.threads(preferences(context).getInt("engine_threads", 1))
     fun hashMb(context: Context): Int =

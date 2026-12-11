@@ -2,6 +2,7 @@ package com.shinpstudio.shogireviewoverlay
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -33,6 +34,88 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
 
     private fun dp(amount: Int): Int = (amount * resources.displayMetrics.density).toInt()
+
+    private fun showFramePresets() {
+        val presets = OverlaySettings.framePresets(this)
+        val targetLabel = if (OverlaySettings.target(this) == ReviewTarget.SHOGI_QUEST)
+            "将棋クエスト" else "将棋ウォーズ"
+        val title = "$targetLabel の枠セット"
+        val builder = AlertDialog.Builder(this).setTitle(title)
+            .setPositiveButton("今の枠を保存") { _, _ -> saveCurrentFrames() }
+            .setNegativeButton("閉じる", null)
+        if (presets.isEmpty()) {
+            builder.setMessage("保存済みの枠セットはありません。盤面と上下の持ち駒枠をまとめて保存できます。")
+        } else {
+            builder.setItems(presets.map { it.name }.toTypedArray()) { _, index ->
+                val preset = presets[index]
+                AlertDialog.Builder(this).setTitle(preset.name)
+                    .setMessage("適用すると今の枠が切り替わり、実行中の解析は停止します。今の枠を残したい場合は先に保存してください。")
+                    .setPositiveButton("適用") { _, _ ->
+                        OverlayService.stopAll(this)
+                        OverlaySettings.applyFramePreset(this, preset)
+                        status.text = "「${preset.name}」を適用しました。「解析オーバーレイ開始」を押してください。"
+                    }
+                    .setNegativeButton("戻る") { _, _ -> showFramePresets() }
+                    .setNeutralButton("削除") { _, _ ->
+                        AlertDialog.Builder(this).setTitle("「${preset.name}」を削除しますか？")
+                            .setMessage("保存したセットだけを削除します。現在の枠は変わりません。")
+                            .setPositiveButton("削除") { _, _ ->
+                                OverlaySettings.storeFramePresets(this, presets.filterNot { it.name == preset.name })
+                                showFramePresets()
+                            }
+                            .setNegativeButton("キャンセル") { _, _ -> showFramePresets() }
+                            .show()
+                    }.show()
+            }
+        }
+        builder.show()
+    }
+
+    private fun saveCurrentFrames() {
+        val input = EditText(this).apply {
+            hint = "例：観戦用"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            filters = arrayOf(android.text.InputFilter.LengthFilter(FramePreset.MAX_NAME_LENGTH))
+            setSingleLine(true)
+        }
+        val container = LinearLayout(this).apply {
+            setPadding(dp(24), 0, dp(24), 0)
+            addView(input, LinearLayout.LayoutParams(-1, -2))
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("今の枠を保存")
+            .setView(container)
+            .setPositiveButton("保存", null)
+            .setNegativeButton("キャンセル") { _, _ -> showFramePresets() }
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val name = input.text.toString().trim()
+                if (!FramePreset.validName(name)) {
+                    input.error = "枠セット名を入力してください"
+                    return@setOnClickListener
+                }
+                val presets = OverlaySettings.framePresets(this)
+                val exists = presets.any { it.name == name }
+                if (!exists && presets.size >= FramePreset.MAX_COUNT) {
+                    input.error = "最大${FramePreset.MAX_COUNT}件です。不要な枠を削除するか、保存済みの名前を指定してください。"
+                    return@setOnClickListener
+                }
+                val preset = OverlaySettings.currentFrames(this, name)
+                fun save() {
+                    OverlaySettings.storeFramePresets(this, presets.filterNot { it.name == name } + preset)
+                    status.text = "「$name」に今の枠を保存しました"
+                    dialog.dismiss()
+                    showFramePresets()
+                }
+                if (exists) {
+                    AlertDialog.Builder(this).setTitle("「$name」を上書きしますか？")
+                        .setPositiveButton("上書き") { _, _ -> save() }
+                        .setNegativeButton("キャンセル", null).show()
+                } else save()
+            }
+        }
+        dialog.show()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -115,6 +198,7 @@ class MainActivity : Activity() {
             }
         }
         content.addView(targetSelector)
+        button("枠セットを保存・切替") { showFramePresets() }
         content.addView(text("盤面位置はアプリ別に記憶します。開始後に緑枠が出ます。位置が違う場合だけ画面上の「枠調整」を使ってください。", 13f))
 
         button("解析オーバーレイを開始", prominent = true) { requestReview() }
