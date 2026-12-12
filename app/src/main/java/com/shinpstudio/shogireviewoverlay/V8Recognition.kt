@@ -313,7 +313,37 @@ internal class V8Recognition(
         return if (retry.sfen != null) retry else original
     }
 
-    fun recognize(frame:Bitmap, geometry:BoardRect, top:BoardRect,bottom:BoardRect,turn:Side):BoardRecognition {
+    fun recognize(frame: Bitmap, geometry: BoardRect, top: BoardRect, bottom: BoardRect, turn: Side): BoardRecognition {
+        val original = recognizeOnce(frame, geometry, top, bottom, turn)
+        if (original.sfen != null || !quest || original.diagnosticBoard == null) return original
+        // Use grid evidence only to recover an inconclusive result. Two independently
+        // sampled, inventory-valid reads must agree; the saved preset never changes.
+        return runCatching {
+            val w = frame.width
+            val h = frame.height
+            val base = crop(geometry.pixels(w, h), w, h)
+            val image = readRegion(frame, base)
+            val grid = QuestGridAlignment.find(image.width, image.height, image.pixels)
+                ?: return@runCatching original
+            val aligned = Crop(base.l + grid.left, base.t + grid.top, base.l + grid.right, base.t + grid.bottom)
+            val unit = ((aligned.h / 9f) * .008f).roundToInt().coerceAtLeast(1)
+            val second = Crop(aligned.l + unit, aligned.t + unit, aligned.r, aligned.b + 3 * unit)
+            fun verify(c: Crop): BoardRecognition {
+                val normalized = BoardRect(c.l.toFloat() / w, c.t.toFloat() / h,
+                    c.w.toFloat() / w, c.h.toFloat() / h)
+                return recognizeOnce(frame, normalized, top, bottom, turn)
+            }
+            try {
+                val first = verify(aligned)
+                if (first.sfen != null && first.sfen == verify(second).sfen)
+                    first.copy(message = first.message + "?罫線補正") else original
+            } finally {
+                resetBoardCache()
+            }
+        }.getOrDefault(original)
+    }
+
+    private fun recognizeOnce(frame:Bitmap, geometry:BoardRect, top:BoardRect,bottom:BoardRect,turn:Side):BoardRecognition {
         val start = System.nanoTime()
         var diagnostic: List<Piece?>? = null
         try {
