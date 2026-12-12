@@ -246,7 +246,7 @@ internal class V8Recognition(
     private fun questBadgeCandidate(
         boards: List<List<Piece?>>, boardCrop: Crop, crops: List<Crop>,
         images: List<V8ImageInput.Rgb>, pieces: List<List<D>>, boardImage: V8ImageInput.Rgb,
-        turn: Side, start: Long,
+        turn: Side, start: Long, coverageRetry: Boolean = false,
     ): BoardRecognition? {
         val observed = mutableMapOf<Side, Map<PieceType, Int?>>()
         val plateBoxes = mutableListOf<Triple<Side, PieceType, HandCropBox>>()
@@ -260,6 +260,9 @@ internal class V8Recognition(
                 counts[type] = questHands.readPlateBadge(images[i],
                     box.left - crop.l, box.top - crop.t, box.right - crop.l, box.bottom - crop.t,
                     side, boardCrop.w / 9f, boardCrop.h / 9f)
+                    ?: if (coverageRetry) questHands.readPlateBadgeCoverage(images[i],
+                        box.left - crop.l, box.top - crop.t, box.right - crop.l, box.bottom - crop.t,
+                        side, boardCrop.w / 9f, boardCrop.h / 9f) else null
                 plateBoxes += Triple(side, type, box)
             }
             observed[side] = counts
@@ -434,6 +437,9 @@ internal class V8Recognition(
                 val badges = runCatching { questBadgeCandidate(listOf(initial, board).distinct(), bc, original,
                     handPixels, handInk, boardPixels, turn, start) }.getOrNull()
                 if (badges != null) return badges
+                val refined = runCatching { questBadgeCandidate(listOf(initial, board).distinct(), bc, original,
+                    handPixels, handInk, boardPixels, turn, start, coverageRetry = true) }.getOrNull()
+                if (refined != null) return refined
             }
             val handsAndDigits = digitReadings.mapNotNull { digits ->
                 val hands = runCatching {

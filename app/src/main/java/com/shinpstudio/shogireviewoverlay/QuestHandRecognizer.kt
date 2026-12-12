@@ -225,7 +225,7 @@ internal class QuestHandRecognizer(iconText: String, digitText: String) {
 
     private fun count(
         pixels: IntArray, w: Int, h: Int, icon: Icon, side: Side,
-        cellW: Float, cellH: Float, trace: HandCropTrace? = null
+        cellW: Float, cellH: Float, trace: HandCropTrace? = null, coverageRetry: Boolean = false,
     ): Int? {
         val left = if (side == Side.WHITE) icon.left - .42f * cellW
                    else icon.right - .25f * cellW
@@ -239,7 +239,7 @@ internal class QuestHandRecognizer(iconText: String, digitText: String) {
         val x1 = right.roundToInt().coerceIn(0, w)
         val y0 = top.roundToInt().coerceIn(0, h)
         val y1 = bottom.roundToInt().coerceIn(0, h)
-        val result = readRedBadgeInRegion(pixels, w, h, x0, x1, y0, y1, trace)
+        val result = readRedBadgeInRegion(pixels, w, h, x0, x1, y0, y1, trace, coverageRetry)
         trace?.add(x0, y0, x1, y1, "badge", result?.toString() ?: "?")
         return result
     }
@@ -250,10 +250,62 @@ internal class QuestHandRecognizer(iconText: String, digitText: String) {
         side: Side, cellW: Float, cellH: Float,
     ): Int? = count(rgb.pixels, rgb.width, rgb.height, Icon(left, right, top, bottom - 1), side, cellW, cellH)
 
+    internal fun readPlateBadgeCoverage(
+        rgb: V8ImageInput.Rgb, left: Int, top: Int, right: Int, bottom: Int,
+        side: Side, cellW: Float, cellH: Float,
+    ): Int? = count(rgb.pixels, rgb.width, rgb.height, Icon(left, right, top, bottom - 1),
+        side, cellW, cellH, coverageRetry = true)
+
+    private fun matchBadgeCoverage(
+        pixels: IntArray, sourceWidth: Int, left: Int, top: Int, width: Int, height: Int,
+    ): Char? {
+        // Do not normalize a possibly merged two-digit badge as if it were one digit.
+        if (width < 12 || height < 18 || width.toDouble() / height !in .44.. .93) return null
+        val coverage = DoubleArray(16 * 24)
+        for (y in 0 until 24) for (x in 0 until 16) {
+            val l = x * width
+            val r = (x + 1) * width
+            val t = y * height
+            val b = (y + 1) * height
+            var weighted = 0
+            for (sy in t / 24..(b - 1) / 24) for (sx in l / 16..(r - 1) / 16) {
+                if (!isRed(pixels[(top + sy) * sourceWidth + left + sx])) continue
+                val dx = min(r, (sx + 1) * 16) - max(l, sx * 16)
+                val dy = min(b, (sy + 1) * 24) - max(t, sy * 24)
+                weighted += dx * dy
+            }
+            coverage[y * 16 + x] = weighted.toDouble() / (width * height)
+        }
+        val proj = DoubleArray(16 + 24)
+        var norm = 0.0
+        for (y in 0 until 24) for (x in 0 until 16) {
+            val v = coverage[y * 16 + x]
+            proj[y] += v
+            proj[24 + x] += v
+            norm += v * v
+        }
+        if (norm <= 0.0) return null
+        val pn = proj.sumOf { it * it }
+        val options = verifiedDigits.map { (code, ref) ->
+            var dot = 0.0
+            var rn = 0.0
+            var overlap = 0.0
+            for (i in proj.indices) {
+                val v = ref.projection[i].toDouble()
+                dot += proj[i] * v
+                rn += v * v
+            }
+            for (i in coverage.indices) if (ref.bits[i]) overlap += coverage[i]
+            code to (0.55 * dot / sqrt(pn * rn) + 0.45 * overlap / sqrt(norm * ref.ink))
+        }.sortedByDescending { it.second }
+        val topMatch = options.first()
+        return topMatch.first.takeIf { topMatch.second >= .90 && topMatch.second - options[1].second >= .05 }
+    }
+
     /** The same color/shape parsing used for the real screenshot test fixtures. */
     internal fun readRedBadgeInRegion(
         pixels: IntArray, w: Int, h: Int, x0: Int, x1: Int, y0: Int, y1: Int,
-        trace: HandCropTrace? = null
+        trace: HandCropTrace? = null, coverageRetry: Boolean = false,
     ): Int? {
         if (x0 < 0 || y0 < 0 || x1 > w || y1 > h ||
             x1 <= x0 || y1 <= y0 || pixels.size < w * h) return null
@@ -264,6 +316,9 @@ internal class QuestHandRecognizer(iconText: String, digitText: String) {
         val detected = StringBuilder()
         var cursor = 0
         val redTotal = redPerColumn.sum()
+        val runs = redPerColumn.indices.count { i ->
+            redPerColumn[i] > 0 && (i == 0 || redPerColumn[i - 1] == 0)
+        }
         while (cursor < redPerColumn.size) {
             if (redPerColumn[cursor] == 0) { cursor++; continue }
             val start = cursor
@@ -291,8 +346,11 @@ internal class QuestHandRecognizer(iconText: String, digitText: String) {
                 bits[y * 16 + x] = isRed(pixels[sy * w + sx])
             }
             val guessed = match(makeGlyph(16, 24, bits), verifiedDigits) ?: return null
-            if (guessed.score < .78 || guessed.margin < .075) return null
-            detected.append(guessed.code)
+            val confirmed = if (guessed.score >= .78 && guessed.margin >= .075) guessed.code
+                else if (coverageRetry && runs == 1)
+                    matchBadgeCoverage(pixels, w, x0 + start, minY, srcW, srcH)
+                else null
+            detected.append(confirmed ?: return null)
         }
         if (detected.isEmpty()) return if (redTotal < 24) 1 else null
         val raw = detected.toString()
