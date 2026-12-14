@@ -166,9 +166,12 @@ internal class V8Recognition(
         return Piece(PieceType.fromSfen(token.last()), if (k <= 14) Side.BLACK else Side.WHITE, token.startsWith("+"))
     }
 
-    private fun readQuestHandInk(pixels: List<V8ImageInput.Rgb>, crops: List<Crop>, board: Crop): List<List<D>> {
+    private fun readQuestHandInk(
+        pixels: List<V8ImageInput.Rgb>, crops: List<Crop>, board: Crop,
+        shiftX: Double = 0.0, shiftY: Double = 0.0,
+    ): List<List<D>> {
         fun box(c: Crop) = QuestHandInk.Box(c.l,c.t,c.r,c.b)
-        val sides = List(2) { i -> QuestHandInk.plates(pixels[i],box(crops[i]),box(board),i==0) }
+        val sides = List(2) { i -> QuestHandInk.plates(pixels[i], box(crops[i]), box(board), i == 0, shiftX, shiftY) }
         val plates = sides.flatten()
         if (plates.isEmpty()) return listOf(emptyList(),emptyList())
         val scores = execute(questHandInk,QuestHandInk.tensor(plates),
@@ -441,6 +444,22 @@ internal class V8Recognition(
                     handPixels, handInk, boardPixels, turn, start, coverageRetry = true) }.getOrNull()
                 if (refined != null) return refined
             }
+            // Retry pixel evidence inside the saved tray only after the ordinary readers fail.
+            // Never manufacture a missing kind from the inventory. Both shifted samplings
+            // must independently recognize the same legal position.
+            val shiftedHands = runCatching {
+                val boards = listOf(initial, board).distinct()
+                fun reread(dx: Double, dy: Double): BoardRecognition? {
+                    val shifted = deduplicateQuestHand(readQuestHandInk(handPixels, original, bc, dx, dy))
+                    return questBadgeCandidate(boards, bc, original, handPixels, shifted,
+                        boardPixels, turn, start, coverageRetry = true)
+                }
+                val a = reread(-.06, -.04)
+                val b = if (a?.sfen != null) reread(.06, .04) else null
+                if (a?.sfen != null && a.sfen == b?.sfen)
+                    a.copy(message = a.message + "・持ち駒枠再読込") else null
+            }.getOrNull()
+            if (shiftedHands != null) return shiftedHands
             val handsAndDigits = digitReadings.mapNotNull { digits ->
                 val hands = runCatching {
                     mapOf(Side.WHITE to assign(pieces[0], digits[0]), Side.BLACK to assign(pieces[1], digits[1]))
@@ -467,13 +486,12 @@ internal class V8Recognition(
     override fun close(){models.asReversed().forEach{it.close()};models.clear()}
 }
 
-/** Suppress only same-kind boxes centered on the same physical piece in one tray. */
+/** Suppress boxes centered on the same physical piece, even if their labels differ. */
 internal object QuestHandPieceDeduplication {
     data class Box(val kind: Int, val x: Float, val y: Float, val w: Float, val h: Float, val score: Float)
 
     fun <T> suppress(pieces: List<T>, box: (T) -> Box): List<T> {
         val boxes = pieces.map(box)
-        if (boxes.map { it.kind }.distinct().size == boxes.size) return pieces
         val kept = mutableListOf<Int>()
         for (i in boxes.indices.sortedByDescending { boxes[it].score }) {
             if (kept.none { duplicate(boxes[it], boxes[i]) }) kept += i
@@ -482,7 +500,7 @@ internal object QuestHandPieceDeduplication {
     }
 
     private fun duplicate(a: Box, b: Box): Boolean {
-        if (a.kind != b.kind || a.w <= 0f || a.h <= 0f || b.w <= 0f || b.h <= 0f) return false
+        if (a.w <= 0f || a.h <= 0f || b.w <= 0f || b.h <= 0f) return false
         if (abs(a.x - b.x) > min(a.w, b.w) * .22f ||
             abs(a.y - b.y) > min(a.h, b.h) * .42f) return false
         val width = min(a.x + a.w / 2, b.x + b.w / 2) - max(a.x - a.w / 2, b.x - b.w / 2)

@@ -28,13 +28,15 @@ class QuestHandPieceDeduplicationTest {
         assertEquals(listOf(lance, other), suppress(lance, other))
     }
 
-    @Test fun overlappingDifferentKindsAreLeftToInventoryValidation() {
-        val other = duplicateLance.copy(kind = 4)
-        assertEquals(listOf(lance, other), suppress(lance, other))
+    @Test fun onePlateCannotBeCountedAsBothLanceAndGold() {
+        val gold = duplicateLance.copy(kind = 2)
+        assertEquals(listOf(lance), suppress(gold, lance))
+        val silver = lance.copy(kind = 3, x = .35f)
+        assertEquals(listOf(lance, silver), suppress(gold, lance, silver))
     }
 
     @Test fun horizontallyOffsetNeighborIsNotSuppressedEvenWithOverlap() {
-        val other = lance.copy(x = .233f)
+        val other = lance.copy(x = .233f, kind = 3)
         assertEquals(listOf(lance, other), suppress(lance, other))
     }
 }

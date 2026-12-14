@@ -26,12 +26,15 @@ internal object QuestHandInk {
     }
 
     /** `rgb` pixels are local to `tray`; all boxes use screenshot coordinates. */
-    fun plates(rgb: V8ImageInput.Rgb, tray: Box, board: Box, top: Boolean): List<Plate> {
+    fun plates(
+        rgb: V8ImageInput.Rgb, tray: Box, board: Box, top: Boolean,
+        shiftX: Double = 0.0, shiftY: Double = 0.0,
+    ): List<Plate> {
         val w = board.w / 9.0
         val h = board.h / 9.0
-        val row = if (top) board.t - 1.17 * h else board.b + .07 * h
+        val row = (if (top) board.t - 1.17 * h else board.b + .07 * h) + shiftY * h
         return (0..6).mapNotNull { col ->
-            val center = board.l + (col + (if (top) 2 else 0) + .5) * w
+            val center = board.l + (col + (if (top) 2 else 0) + .5 + shiftX) * w
             val slot = Box(round(center-.46*w).toInt(),round(row-.05*h).toInt(),
                 round(center+.46*w).toInt(),round(row+1.15*h).toInt())
             plate(rgb,tray,slot,top)
