@@ -17,11 +17,20 @@ class QuestHandInkTest {
         image.pixels[24*crop.w+77]=0xff3012
         val found=QuestHandInk.plates(image,crop,board,false)
         assertEquals(1,found.size)
+        assertEquals(0,found.single().slotIndex)
         assertTrue(found.single().bounds.l in 5..8)
         assertTrue(found.single().bounds.r in 33..35)
         assertFalse(found.single().upsideDown)
         assertEquals(2*32*32,QuestHandInk.tensor(found).size)
     }
+    @Test fun anIsolatedKnightPlateKeepsItsSlotIndex() {
+        val crop=QuestHandInk.Box(0,460,298,520)
+        val image=V8ImageInput.Rgb(crop.w,crop.h,IntArray(crop.w*crop.h){navy})
+        for (y in 7..40) for (x in 86..113) image.pixels[y*crop.w+x]=gold
+        val plate=QuestHandInk.plates(image,crop,board,false).single()
+        assertEquals('N',QuestHandInk.KINDS[plate.slotIndex])
+    }
+
     @Test fun topRotationProducesSameInkAsTheUprightGlyphAndIgnoresVividRed() {
         val pixels=IntArray(1024){gold}
         for (y in 9..20) for (x in 12..15) pixels[y*32+x]=0x221810

@@ -14,6 +14,16 @@ class QuestCellRecoveryTest {
         copy(board = board.toMutableList().apply { this[square] = piece })
 
     @Test
+    fun cropConsensusNeedsTwoMatchingNonEmptyReadings() {
+        val silver = Piece(PieceType.SILVER, Side.BLACK, promoted = true)
+        val knight = silver.copy(type = PieceType.KNIGHT)
+        assertEquals(silver, QuestCellRecovery.cropConsensus(listOf(silver, silver, knight)))
+        assertEquals(silver, QuestCellRecovery.cropConsensus(listOf(null, silver, silver)))
+        assertNull(QuestCellRecovery.cropConsensus(listOf(knight, silver, null)))
+        assertNull(QuestCellRecovery.cropConsensus(listOf(null, silver, null)))
+    }
+
+    @Test
     fun readsOnlyExcessKindAndChangesExactlyOneSquare() {
         val bad = original.withPiece(bishop, Piece(PieceType.SILVER, Side.BLACK))
         val plan = requireNotNull(QuestCellRecovery.plan(bad))

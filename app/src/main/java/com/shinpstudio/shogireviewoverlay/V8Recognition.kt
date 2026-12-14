@@ -69,7 +69,7 @@ internal class V8Recognition(
         return V8ImageInput.Rgb(crop.w, crop.h, pixels)
     }
     private data class D(val k:Int,val x:Float,val y:Float,val w:Float,val h:Float,val score:Float,
-                         val alternatives: List<Int> = emptyList())
+                         val alternatives: List<Int> = emptyList(), val fixedKind: Int? = null)
     private fun crop(r:RectF, w:Int,h:Int): Crop {
         require(r.left>=0 && r.top>=0 && r.right<=w && r.bottom<=h) { "枠が画面外です" }
         val c=Crop(r.left.roundToInt(),r.top.roundToInt(),r.right.roundToInt(),r.bottom.roundToInt())
@@ -190,7 +190,8 @@ internal class V8Recognition(
                     b.w.toFloat()/c.w,b.h.toFloat()/c.h,1f,
                     (QuestHandInk.KINDS.indices).filter { it != k }
                         .sortedByDescending { scores[j+it] }.take(2)
-                        .map { handKinds.indexOf(QuestHandInk.KINDS[it]) })
+                        .map { handKinds.indexOf(QuestHandInk.KINDS[it]) },
+                    QuestHandInk.KINDS.getOrNull(p.slotIndex)?.let { handKinds.indexOf(it) })
             }
         }
     }
@@ -309,12 +310,58 @@ internal class V8Recognition(
             "・持ち駒CNN・赤字再読込・${Squares.japanese(recovery.square)}再読込")
     }
 
+    private fun recoverQuestBoardFromFixedHands(
+        frame: Bitmap, boardCrop: Crop, boardPixels: V8ImageInput.Rgb, board: List<Piece?>,
+        crops: List<Crop>, pieces: List<List<D>>, digits: List<List<D>>, turn: Side, start: Long,
+    ): BoardRecognition? {
+        if (pieces.flatten().any { it.fixedKind != it.k }) return null
+        val hands = mapOf(Side.WHITE to assign(pieces[0], digits[0]), Side.BLACK to assign(pieces[1], digits[1]))
+        val plan = QuestCellRecovery.plan(ShogiPosition(board, turn, hands, 1)) ?: return null
+        val cells = plan.squares.filter { square ->
+            val p = requireNotNull(board[square])
+            p.promoted && ((p.type == PieceType.KNIGHT && plan.missing == PieceType.SILVER) ||
+                (p.type == PieceType.SILVER && plan.missing == PieceType.KNIGHT))
+        }
+        if (cells.isEmpty()) return null
+
+        // The older classifier takes an 81-tile tensor. Only disputed cells can
+        // contribute evidence, and the model is never run on the normal path.
+        val offset = (.018f * boardCrop.h / 9f).roundToInt().coerceAtLeast(1)
+        val votes = listOf(0, -offset, offset).map { dy ->
+            val sample = boardCrop.copy(t = boardCrop.t + dy, b = boardCrop.b + dy)
+            if (sample.t < 0 || sample.b > frame.height) List(cells.size) { null }
+            else {
+                val pixels = if (dy == 0) boardPixels else readRegion(frame, sample)
+                val input = V8ImageInput.board(pixels, boardCropWidth, cells).copyOf(81 * 3 * 24 * 24)
+                readBoard(boardNet, input, 3).take(cells.size)
+            }
+        }
+        val comparison = board.toMutableList()
+        cells.forEachIndexed { i, square ->
+            comparison[square] = QuestCellRecovery.cropConsensus(votes.map { it[i] })
+        }
+        val repair = QuestCellRecovery.uniquePromotedKnightSilver(
+            board, comparison, turn, corroborate = { comparison[it] }, reconcile = { hands }
+        ) ?: return null
+        return candidate(repair.position.board, crops, pieces, digits, turn, start,
+            "・盤面CNN・持ち駒固定枠・${Squares.japanese(repair.square)}再読").takeIf { it.sfen != null }
+    }
+
     private fun handCandidate(board:List<Piece?>,crops:List<Crop>,pieces:List<List<D>>,
-                              digits:List<List<D>>,turn:Side,start:Long,suffix:String="",maxHandCount:Int=18):BoardRecognition {
+                              digits:List<List<D>>,turn:Side,start:Long,suffix:String="",maxHandCount:Int=18,
+                              onFixedSlotConflict: (() -> Unit)? = null):BoardRecognition {
         val original = candidate(board,crops,pieces,digits,turn,start,suffix,maxHandCount)
         if (!quest || original.sfen != null) return original
         val corrected = runCatching { correctHandKinds(board,pieces,digits,turn) }.getOrNull()
             ?: return original
+        if (pieces.indices.any { i -> pieces[i].indices.any { j ->
+                val before = pieces[i][j]
+                val after = corrected[i][j]
+                before.k != after.k && before.fixedKind != null && before.fixedKind != after.k
+            } }) {
+            onFixedSlotConflict?.invoke()
+            return original
+        }
         val retry = candidate(board,crops,corrected,digits,turn,start,"$suffix・持ち駒駒種補正",maxHandCount)
         return if (retry.sfen != null) retry else original
     }
@@ -394,13 +441,26 @@ internal class V8Recognition(
             } else null
             if (handInk != null) {
                 val tag = if (primary != null) "・盤面CNN・持ち駒CNN" else "・持ち駒CNN"
-                val trial = handCandidate(initial,original,handInk,firstDigits,turn,start,tag,maxHandCount=9)
+                val conflictingDigits = mutableListOf<List<List<D>>>()
+                val trial = handCandidate(initial,original,handInk,firstDigits,turn,start,tag,maxHandCount=9,
+                    onFixedSlotConflict = { conflictingDigits += firstDigits })
                 if (trial.sfen != null) return trial
                 val previous = if (newer != null) runCatching { older }.getOrNull() else null
                 if (previous != null && previous != firstDigits) {
                     val retry = handCandidate(initial,original,handInk,previous,turn,start,
-                        "$tag・枚数再読込",maxHandCount=9)
+                        "$tag・枚数再読込",maxHandCount=9, onFixedSlotConflict = { conflictingDigits += previous })
                     if (retry.sfen != null) return retry
+                }
+                if (conflictingDigits.isNotEmpty()) {
+                    val recovered = conflictingDigits.mapNotNull { counts ->
+                        runCatching {
+                            recoverQuestBoardFromFixedHands(frame, bc, boardPixels, initial, original,
+                                handInk, counts, turn, start)
+                        }.getOrNull()
+                    }.distinctBy { it.sfen }.singleOrNull()
+                    // Do not fall back to a detector that can accept the conflicting hand rewrite.
+                    resetBoardCache()
+                    return recovered ?: trial
                 }
             }
 

@@ -71,6 +71,13 @@ internal object QuestCellRecovery {
         }.singleOrNull()
     }
 
+    /** Three local reads may outvote one shifted crop, but not two. */
+    fun cropConsensus(readings: List<Piece?>): Piece? {
+        if (readings.size != 3) return null
+        return readings.filterNotNull().groupingBy { it }.eachCount()
+            .entries.singleOrNull { it.value >= 2 }?.key
+    }
+
     fun unique(plans: List<Plan>, readings: Map<Int, Piece?>): Recovery? {
         val candidates = plans.flatMap { plan ->
             plan.squares.mapNotNull { square ->

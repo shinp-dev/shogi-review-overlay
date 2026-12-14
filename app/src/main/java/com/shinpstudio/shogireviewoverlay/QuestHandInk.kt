@@ -15,7 +15,7 @@ internal object QuestHandInk {
         val w get() = r - l
         val h get() = b - t
     }
-    data class Plate(val bounds: Box, val pixels: IntArray, val upsideDown: Boolean)
+    data class Plate(val bounds: Box, val pixels: IntArray, val upsideDown: Boolean, val slotIndex: Int = -1)
 
     private fun gold(p: Int): Boolean {
         val r = p shr 16 and 255
@@ -37,7 +37,7 @@ internal object QuestHandInk {
             val center = board.l + (col + (if (top) 2 else 0) + .5 + shiftX) * w
             val slot = Box(round(center-.46*w).toInt(),round(row-.05*h).toInt(),
                 round(center+.46*w).toInt(),round(row+1.15*h).toInt())
-            plate(rgb,tray,slot,top)
+            plate(rgb,tray,slot,top)?.copy(slotIndex = col)
         }
     }
 
