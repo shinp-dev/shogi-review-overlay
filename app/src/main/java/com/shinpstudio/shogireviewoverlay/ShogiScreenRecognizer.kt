@@ -13,7 +13,8 @@ data class BoardRecognition(
     val offsetY: Int = 0,
     val uncertainSquares: List<Int> = emptyList(),
     val diagnosticBoard: List<Piece?>? = board,
-    val handCrops: List<HandCropBox> = emptyList()
+    val handCrops: List<HandCropBox> = emptyList(),
+    val gridOrCellRepair: Boolean = false,
 )
 
 /** 81-square offline grayscale CNN; hand recognition and legal/inventory checks remain separate. */
@@ -24,7 +25,7 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
     private val cache = BoardAlignment.CnnCache()
     private var pixelsBuffer = IntArray(0)
     private var cacheGeometry = ""
-    fun clearCache() { cache.clear(); cacheGeometry = ""; v8?.second?.resetBoardCache() }
+    fun clearCache() { cache.clear(); cacheGeometry = ""; v8?.resetBoardCache() }
 
     private val questHands: QuestHandRecognizer = QuestHandRecognizer(
         context.assets.open("shogi_quest_hand_icons_v1.txt")
@@ -33,29 +34,17 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
             .bufferedReader().use { it.readText() }
     )
 
-    private val warsHands = WarsHandRecognizer(
-        context.assets.open("shogi_wars_hand_icons_v1.txt")
-            .bufferedReader().use { it.readText() },
-        context.assets.open("shogi_wars_hand_digits_v1.txt")
-            .bufferedReader().use { it.readText() }
-    )
+    private var v8: V8Recognition? = null
 
-    private var v8: Pair<ReviewTarget, V8Recognition>? = null
-
-    private fun v8For(target: ReviewTarget): V8Recognition {
-        val current = v8
-        if (current?.first == target) return current.second
-        v8 = null
-        current?.second?.close()
-        return V8Recognition(context, target, questHands).also { v8 = target to it }
-    }
+    private fun v8ForQuest(): V8Recognition =
+        v8 ?: V8Recognition(context, questHands).also { v8 = it }
 
     fun recognize(frame: Bitmap, geometry: BoardRect, turn: Side, diagnostic: Boolean = false,
                   handFrames: Pair<BoardRect,BoardRect>? = null): BoardRecognition {
         if (OverlaySettings.useV8(context) && !diagnostic) {
             val frames = handFrames ?: return BoardRecognition(null,"上下の持ち駒枠を調整してください",0)
             return try {
-                val model = v8For(OverlaySettings.target(context))
+                val model = v8ForQuest()
                 model.recognize(frame, geometry, frames.first, frames.second, turn)
             } catch (error: Exception) {
                 BoardRecognition(null,"DNN v8 初期化失敗: ${error.message}（設定で従来方式に戻せます）",0)
@@ -97,11 +86,7 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
         val board = corrected.board
         val occupied = corrected.occupied
         val trace = HandCropTrace()
-        val target = OverlaySettings.target(context)
-        val hands = if (target == ReviewTarget.SHOGI_WARS) warsHands.recognize(
-            pixels, frame.width, frame.height,
-            r.left + corrected.dx, r.top + corrected.dy, r.width(), r.height(), board, trace
-        ) else questHands.recognize(
+        val hands = questHands.recognize(
             pixels, frame.width, frame.height,
             r.left + corrected.dx, r.top + corrected.dy, r.width(), r.height(), board, trace
         )
@@ -118,31 +103,16 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
             diagnosticBoard = board,
             handCrops = trace.boxes.toList()
         )
-        // The Wars tray has a different style and no fixed piece order.
-        // Use a restricted set of verified real-image hand glyphs and validate
-        // the entire inventory before using a midgame SFEN.
-        if (target == ReviewTarget.SHOGI_WARS) {
-            if (hands != null) {
-                val position = ShogiPosition(board, turn, hands, 1)
-                return BoardRecognition(
-                    ReviewStateTracker.format(position),
-                    "ウォーズ：盤上${occupied}枚＋持ち駒${40 - occupied}枚を照合（手番はボタン指定）",
-                    occupied, board, corrected.dx, corrected.dy, handCrops = trace.boxes.toList()
-                )
-            }
-        }
         // A Quest review can start at any move if both holding trays are
         // visible and their red counts, together with the board, pass
         // the standard 40-piece inventory. Unknown numbers fail closed.
-        if (target == ReviewTarget.SHOGI_QUEST) {
-            if (hands != null) {
-                val position = ShogiPosition(board, turn, hands, 1)
-                return BoardRecognition(
-                    ReviewStateTracker.format(position),
-                    "盤上${occupied}枚＋持ち駒${40 - occupied}枚を確認（直接SFEN生成、手番はボタン指定）",
-                    occupied, board, corrected.dx, corrected.dy, handCrops = trace.boxes.toList()
-                )
-            }
+        if (hands != null) {
+            val position = ShogiPosition(board, turn, hands, 1)
+            return BoardRecognition(
+                ReviewStateTracker.format(position),
+                "盤上${occupied}枚＋持ち駒${40 - occupied}枚を確認（直接SFEN生成、手番はボタン指定）",
+                occupied, board, corrected.dx, corrected.dy, handCrops = trace.boxes.toList()
+            )
         }
         if (occupied != 40) return BoardRecognition(
             null,
@@ -171,5 +141,5 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
         )
     }
 
-    override fun close() { v8?.second?.close(); v8 = null; clearCache(); pixelsBuffer = IntArray(0) }
+    override fun close() { v8?.close(); v8 = null; clearCache(); pixelsBuffer = IntArray(0) }
 }

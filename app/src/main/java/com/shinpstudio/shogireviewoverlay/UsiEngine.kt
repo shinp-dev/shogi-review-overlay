@@ -7,12 +7,18 @@ import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
-/** Real USI MultiPV runner for the native YaneuraOu material edition. */
+/** Isolated CPU A/B USI runner, retaining the production opening book. */
 class UsiEngine(private val context: Context, private val keepAlive: Boolean = false) : AutoCloseable {
     companion object {
+        private val stopTimer = Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "shogi-lab-stop").apply { isDaemon = true }
+        }
+
         fun executablePath(context: Context) =
             context.applicationInfo.nativeLibraryDir + "/libshogi_engine.so"
         fun isInstalled(context: Context): Boolean =
@@ -21,7 +27,7 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
 
     private class Session(val process: Process, val reader: BufferedReader,
                           val writer: BufferedWriter, val executor: java.util.concurrent.ExecutorService,
-                          val options: List<String>)
+                          val options: List<String>, val engine: LabEngine)
     private var session: Session? = null
 
     @Synchronized override fun close() {
@@ -40,34 +46,70 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
     }
 
     @Synchronized
-    fun analyze(sfen: String, position: ShogiPosition, count: Int, millis: Int,
+    internal fun analyze(sfen: String, position: ShogiPosition, count: Int, millis: Int,
                 onProgress: ((List<Candidate>) -> Unit)? = null,
-                legalMoves: List<ShogiMove> = ShogiRules.legalMoves(position)): List<Candidate> {
+                legalMoves: List<ShogiMove> = ShogiRules.legalMoves(position),
+                isCurrent: () -> Boolean = { true },
+                onFinalKind: (LabStage) -> Unit = {},
+                onFallback: () -> Unit = {}, runId: Long? = null): List<Candidate> {
+        if (!isCurrent()) throw CancellationException()
+        val entered = SystemClock.elapsedRealtime()
+        val selected = LabEngines.selected(context)
         val bookCandidates = ReviewOpeningBook.lookup(context, position, count, legalMoves)
+        val bookMs = SystemClock.elapsedRealtime() - entered
+        if (!isCurrent()) throw CancellationException()
         if (bookCandidates.isNotEmpty()) {
-            Log.i("ShogiBook", "Opening book hit: ${bookCandidates.size} legal candidates")
+            onFinalKind(LabStage.BOOK)
+            LabEngines.note("book-hit", selected, bookMs, 0, 0, null, bookCandidates.size, runId = runId)
             return bookCandidates
         }
+        try {
+            return search(selected, sfen, position, count, millis, onProgress, legalMoves, bookMs,
+                isCurrent, onFinalKind, runId)
+        } catch (error: Exception) {
+            if (selected != LabEngine.MINI || legalMoves.isEmpty() ||
+                    error is InterruptedException || error is CancellationException ||
+                    !isCurrent() || Thread.currentThread().isInterrupted) throw error
+            close()
+            Log.w("ShogiLabAB", "11mini failed; using stock engine (${error.javaClass.simpleName})")
+            onFallback()
+            return search(LabEngine.MATERIAL, sfen, position, count, millis, null, legalMoves, bookMs,
+                isCurrent, onFinalKind, runId, true)
+        }
+    }
+
+    private fun search(engine: LabEngine, sfen: String, position: ShogiPosition, count: Int, millis: Int,
+                       onProgress: ((List<Candidate>) -> Unit)?, legalMoves: List<ShogiMove>,
+                       bookMs: Long, isCurrent: () -> Boolean, onFinalKind: (LabStage) -> Unit, runId: Long?,
+                       fallback: Boolean = false): List<Candidate> {
+        require(legalMoves.isNotEmpty()) { "合法手なし（詰み等）" }
+        val started = SystemClock.elapsedRealtime()
+        if (!isCurrent()) throw CancellationException()
         val commands = UsiSearchCommands(count, millis,
             OverlaySettings.threads(context), OverlaySettings.hashMb(context))
-        check(isInstalled(context)) { "やねうら王本体がAPKにありません（完全なGitチェックアウトから再ビルドしてください）" }
-        val options = listOf(commands.multiPv, commands.threadsOption, commands.hashOption)
-        if (session?.let { !it.process.isAlive || it.options != options } == true) close()
+        check(engine != LabEngine.MINI || android.os.Build.VERSION.SDK_INT >= 34) {
+            "11miniはAndroid 14以上に対応"
+        }
+        val executable = LabEngines.path(context, engine)
+        check(executable.canExecute()) { "選択した将棋解析エンジンがAPKにありません" }
+        val wanted = minOf(commands.candidateCount, legalMoves.size)
+        val options = listOf("setoption name MultiPV value $wanted",
+            commands.threadsOption, commands.hashOption) + LabEngines.extraOptions(context, engine)
+        if (session?.let { !it.process.isAlive || it.options != options || it.engine != engine } == true) close()
         val fresh = session == null
         val active = session ?: run {
-            val process = ProcessBuilder(executablePath(context))
-                .directory(context.filesDir).redirectErrorStream(true).start()
+            val process = ProcessBuilder(executable.absolutePath)
+                .directory(LabEngines.workingDirectory(context, engine)).redirectErrorStream(true).start()
             Session(process, BufferedReader(InputStreamReader(process.inputStream)),
                 BufferedWriter(OutputStreamWriter(process.outputStream)),
                 Executors.newSingleThreadExecutor { runnable ->
                     Thread(runnable, "shogi-usi-reader").apply { isDaemon = true }
-                }, options).also { session = it }
+                }, options, engine).also { session = it }
         }
         val reader = active.reader
         val writer = active.writer
         val executor = active.executor
-        fun send(command: String) {
-            Log.d("ShogiUsi", "> $command")
+        fun send(command: String) = synchronized(writer) {
             writer.write(command)
             writer.newLine()
             writer.flush()
@@ -76,7 +118,6 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
             val task = executor.submit {
                 while (true) {
                     val line = reader.readLine() ?: error("エンジンが終了しました: $expected")
-                    Log.d("ShogiUsi", "< " + line.take(500))
                     if (line.trim() == expected) return@submit
                 }
             }
@@ -93,52 +134,69 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
                 awaitLine("readyok", 7000)
                 send("usinewgame")
             }
+            if (!isCurrent()) throw CancellationException()
+            val bootMs = if (fresh) SystemClock.elapsedRealtime() - started else 0L
             send("position sfen $sfen")
-
-            val output = executor.submit<Pair<List<UsiPrincipalVariation>, String?>> {
-                val pvByRank = mutableMapOf<Int, UsiPrincipalVariation>()
-                var lastProgressAt = 0L
-                var lastProgressDepth = -1
+            val searchStart = SystemClock.elapsedRealtime()
+            data class SearchResult(val depth: Int?, val pv: List<UsiPrincipalVariation>,
+                                    val best: String?, val firstPreviewMs: Long?)
+            val output = executor.submit<SearchResult> {
+                val sameDepth = LabMultiPv<UsiPrincipalVariation>(wanted) { it.moves.first() }
+                val first = FirstLabTriple<Candidate>(wanted)
+                var firstPreviewMs: Long? = null
                 var bestmove: String? = null
-                val deadline = SystemClock.elapsedRealtime() + commands.thinkMillis + 5500L
-                while (SystemClock.elapsedRealtime() < deadline) {
+                val legalUsi = legalMoves.map { it.usi() }.toHashSet()
+                while (true) {
                     val text = reader.readLine()?.trim() ?: break
-                    Log.d("ShogiUsi", "< " + text.take(1000))
+                    if (!isCurrent()) throw CancellationException()
                     if (text.startsWith("info string CRITICAL ERROR:")) error(text)
                     if (text.startsWith("bestmove ")) {
                         bestmove = text.split(Regex("\\s+")).getOrNull(1)
                         break
                     }
                     val pv = UsiInfoParser.parse(text) ?: continue
-                    if (pv.rank !in 1..commands.candidateCount || pv.moves.isEmpty() ||
-                        UsiInfoParser.score(pv) == null) continue
-                    val old = pvByRank[pv.rank]
-                    if (old == null || pv.depth >= old.depth) pvByRank[pv.rank] = pv
-                    // Only complete MultiPV iterations; never mix search depths.
+                    val beforePv = text.substringBefore(" pv ")
+                    if (pv.rank !in 1..wanted || pv.moves.firstOrNull() !in legalUsi ||
+                        UsiInfoParser.score(pv) == null ||
+                        " lowerbound" in beforePv || " upperbound" in beforePv) {
+                        sameDepth.moveRejected(pv.depth, pv.rank)
+                        continue
+                    }
+                    sameDepth.record(pv.depth, pv.rank, pv)
+                    val iteration = sameDepth.complete() ?: continue
                     val now = SystemClock.elapsedRealtime()
-                    val iteration = pvByRank.values.filter { it.depth == pv.depth }
-                    val wanted = minOf(commands.candidateCount, legalMoves.size)
-                    if (onProgress != null && wanted > 0 && pv.depth >= 2 &&
-                        pv.depth > lastProgressDepth && iteration.size == wanted &&
-                        now - lastProgressAt >= 180L) {
-                        val preview = UsiInfoParser.candidates(position, iteration, null, wanted, legalMoves)
-                        if (preview.size == wanted) {
-                            lastProgressAt = now
-                            lastProgressDepth = pv.depth
-                            onProgress(preview)
+                    if (iteration.first >= 2) {
+                        if (firstPreviewMs == null) firstPreviewMs = now - searchStart
+                        if (onProgress != null) {
+                            val candidates = UsiInfoParser.candidates(position, iteration.second, null, wanted, legalMoves)
+                            first.take(iteration.first, candidates)?.let { onProgress(it) }
                         }
                     }
                 }
-                pvByRank.values.sortedBy { it.rank } to bestmove
+                val best = sameDepth.bestAvailable()
+                SearchResult(best?.first, best?.second.orEmpty(), bestmove, firstPreviewMs)
             }
-            send(commands.go)
-            val (multiPv, bestmove) = output.get(
-                commands.thinkMillis + 6500L, TimeUnit.MILLISECONDS)
+            // Both engines receive the exact same externally enforced search window.
+            val finished = AtomicBoolean(false)
+            send("go infinite")
+            val stop = stopTimer.schedule({
+                synchronized(writer) {
+                    if (!finished.get()) {
+                        try { send("stop") } catch (_: Exception) { active.process.destroy() }
+                    }
+                }
+            }, commands.thinkMillis.toLong(), TimeUnit.MILLISECONDS)
+            val result = try {
+                output.get(commands.thinkMillis + 5000L, TimeUnit.MILLISECONDS)
+            } finally {
+                synchronized(writer) { finished.set(true) }
+                stop.cancel(false)
+            }
+            val (_, multiPv, bestmove, _) = result
             check(bestmove != null) { "エンジンの探索が完了しませんでした" }
             val legal = legalMoves
             val parsed = UsiInfoParser.candidates(position, multiPv, bestmove, commands.candidateCount, legal)
-            Log.i("ShogiUsi", "legal=${legal.size} pv=${multiPv.map { it.moves.firstOrNull() }} " +
-                "bestmove=$bestmove accepted=${parsed.map { it.move.usi() }}")
+            if (!isCurrent()) throw CancellationException()
             check(parsed.isNotEmpty()) {
                 when {
                     legal.isEmpty() -> "合法手なし（詰み等）"
@@ -147,6 +205,11 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
                     else -> "エンジン応答 $bestmove を合法手として確認できません（PV ${multiPv.size}件）"
                 }
             }
+            LabEngines.note(
+                if (fallback) "book-miss-fallback" else "book-miss", engine, bookMs, bootMs,
+                SystemClock.elapsedRealtime() - searchStart, result.depth, parsed.size,
+                result.firstPreviewMs, runId)
+            onFinalKind(if (fallback) LabStage.FALLBACK else LabStage.FINAL)
             return parsed
         } catch (error: Exception) {
             close()

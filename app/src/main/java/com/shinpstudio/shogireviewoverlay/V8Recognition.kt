@@ -12,17 +12,14 @@ import kotlin.math.*
 /** v8 experimental models; screen-up is BLACK, matching the existing overlay. */
 internal class V8Recognition(
     context: Context,
-    target: ReviewTarget,
     private val questHands: QuestHandRecognizer,
 ) : AutoCloseable {
     private val env = OrtEnvironment.getEnvironment()
     private val models = mutableListOf<OrtSession>()
-    private val quest = target == ReviewTarget.SHOGI_QUEST
-    private val boardCropWidth = if (quest) 160 else null
-    private val modelDirectory = when (target) {
-        ReviewTarget.SHOGI_QUEST -> "shogi_v8/quest"
-        ReviewTarget.SHOGI_WARS -> "shogi_v8"
-    }
+    // Quest is the only supported capture target; preserve the Quest pipeline.
+    private val quest = true
+    private val boardCropWidth = 160
+    private val modelDirectory = "shogi_v8/quest"
     private fun model(name: String): OrtSession {
         val bytes = contextAssets.open("$modelDirectory/$name.onnx").use { it.readBytes() }
         return OrtSession.SessionOptions().use { options ->
@@ -344,7 +341,8 @@ internal class V8Recognition(
             board, comparison, turn, corroborate = { comparison[it] }, reconcile = { hands }
         ) ?: return null
         return candidate(repair.position.board, crops, pieces, digits, turn, start,
-            "・盤面CNN・持ち駒固定枠・${Squares.japanese(repair.square)}再読").takeIf { it.sfen != null }
+            "・盤面CNN・持ち駒固定枠・${Squares.japanese(repair.square)}再読")
+            .takeIf { it.sfen != null }?.copy(gridOrCellRepair = true)
     }
 
     private fun handCandidate(board:List<Piece?>,crops:List<Crop>,pieces:List<List<D>>,
@@ -389,7 +387,7 @@ internal class V8Recognition(
             try {
                 val first = verify(aligned)
                 if (first.sfen != null && first.sfen == verify(second).sfen)
-                    first.copy(message = first.message + "?罫線補正") else original
+                    first.copy(message = first.message + "・罫線補正", gridOrCellRepair = true) else original
             } finally {
                 resetBoardCache()
             }

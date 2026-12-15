@@ -4,8 +4,8 @@ import kotlin.math.abs
 
 /** Small board-only probe. It does not allocate a Bitmap or run a model. */
 internal object QuestAutoReview {
-    data class Frame(val square: Int, val ink: IntArray, val sampled: IntArray) {
-        fun matches(other: Frame): Boolean = square == other.square &&
+    data class Frame(val square: Int, val ink: IntArray, val sampled: IntArray, val hands: String? = null) {
+        fun matches(other: Frame): Boolean = square == other.square && hands == other.hands &&
             ink.indices.all {
                 val common = sampled[it] and other.sampled[it]
                 abs(Integer.bitCount(ink[it] and common) - Integer.bitCount(other.ink[it] and common)) < 3
@@ -96,10 +96,16 @@ internal object QuestAutoReview {
         private var claimed = false
         private var pendingFrame: Frame? = null
         private var pendingSince: Long? = null
+        private var lastFrameToken: Long? = null
         @Volatile var revision: Long = 0
             private set
 
-        fun observe(value: Frame?, now: Long): Boolean {
+        fun observe(value: Frame?, now: Long, frameToken: Long? = null): Boolean {
+            // Same ImageReader buffer (or an older delivery) is not new evidence.
+            if (frameToken != null) {
+                if (lastFrameToken?.let { frameToken <= it } == true) return false
+                lastFrameToken = frameToken
+            }
             val previous = frame
             if (previous == null && value == null) return false
             if (value != null && previous?.matches(value) == true) {
@@ -142,6 +148,7 @@ internal object QuestAutoReview {
         }
 
         fun reset() {
+            lastFrameToken = null
             frame = null
             since = 0
             samples = 0

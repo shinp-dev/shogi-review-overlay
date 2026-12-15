@@ -46,6 +46,16 @@ class OverlayService : Service() {
         @Volatile private var running: OverlayService? = null
         @Volatile private var epoch: Long = 0
         fun sessionEpoch(): Long = epoch
+        internal val labGenerations = LabGeneration()
+
+        // End any queued or currently drawn result when the analysis input/settings change.
+        internal fun invalidateLab() {
+            val marker = labGenerations.next()
+            val owner = running ?: return
+            Handler(Looper.getMainLooper()).post {
+                if (running === owner && labGenerations.isCurrent(marker)) owner.clearLab()
+            }
+        }
         fun isCalibrating(): Boolean = running?.calibrating == true
 
         /** Call on the main thread; never read a View from the inference worker. */
@@ -88,17 +98,31 @@ class OverlayService : Service() {
 
         // Capture callbacks may only update an existing overlay. They must
         // never start a stopped service or recreate a window after Exit.
-        fun deliver(intent: Intent, expectedEpoch: Long = epoch, isCurrent: () -> Boolean = { true }) {
-            val owner = running ?: return
+        fun deliver(intent: Intent, expectedEpoch: Long = epoch, isCurrent: () -> Boolean = { true }) =
+            enqueue(intent, expectedEpoch, null, isCurrent)
+
+        internal fun deliverLab(intent: Intent, expectedEpoch: Long, presentation: LabPresentation,
+                                isCurrent: () -> Boolean) =
+            enqueue(intent, expectedEpoch, presentation, isCurrent)
+
+        private fun enqueue(intent: Intent, expectedEpoch: Long, presentation: LabPresentation?,
+                            isCurrent: () -> Boolean) {
+            val ownerAtEnqueue = running
             Handler(Looper.getMainLooper()).post {
-                if (running === owner && !owner.closing && epoch == expectedEpoch && isCurrent()) {
-                    owner.handleAction(intent)
+                val owner = running ?: return@post
+                val valid: () -> Boolean = {
+                    running === owner && !owner.closing && epoch == expectedEpoch && isCurrent() &&
+                        (presentation == null || labGenerations.isCurrent(presentation.run.generation))
+                }
+                if ((ownerAtEnqueue == null || ownerAtEnqueue === owner) && valid()) {
+                    owner.handleAction(intent, presentation, valid)
                 }
             }
         }
 
         fun stopAll(context: Context) {
             epoch++
+            labGenerations.next()
             running?.closeSession()
             context.stopService(Intent(context, ReviewCaptureService::class.java))
             context.stopService(Intent(context, OverlayService::class.java))
@@ -108,6 +132,16 @@ class OverlayService : Service() {
     private lateinit var windows: WindowManager
     private var overlayView: View? = null
     private var values: List<OverlayCandidate> = emptyList()
+    private var labPresentation: LabPresentation? = null
+    private var labDrawValid: (() -> Boolean)? = null
+
+    private fun clearLab() {
+        if (labPresentation == null) return
+        labPresentation = null
+        labDrawValid = null
+        values = emptyList()
+        (overlayView as? CandidateOverlayView)?.setCandidates(values)
+    }
     private var uncertainSquares = intArrayOf()
     private var uncertainDx = 0
     private var uncertainDy = 0
@@ -211,7 +245,8 @@ class OverlayService : Service() {
         recognizedDy = uncertainDy
     }
 
-    private fun handleAction(intent: Intent?) {
+    private fun handleAction(intent: Intent?, presentation: LabPresentation? = null,
+                             drawValid: () -> Boolean = { true }) {
         if (closing) return
         when (intent?.action) {
             ACTION_STATUS -> setStatus(intent.getStringExtra("message") ?: "")
@@ -220,6 +255,7 @@ class OverlayService : Service() {
                 showPendingStatusToast()
             }
             ACTION_PREPARE_CAPTURE -> {
+                clearLab()
                 capturingFrame = true
                 values = emptyList()
                 clearRecognizedPieces()
@@ -243,7 +279,9 @@ class OverlayService : Service() {
             }
             ACTION_CAPTURE_AVAILABILITY -> {
                 captureAvailable = intent.getBooleanExtra("available", false)
-                values = emptyList()
+                val validManual = labPresentation?.run?.source == LabSource.MANUAL &&
+                    labDrawValid?.invoke() == true
+                if (!validManual) { clearLab(); values = emptyList() }
                 clearRecognizedPieces()
                 clearUncertainSquares()
                 setStatus(intent.getStringExtra("message").orEmpty())
@@ -251,7 +289,9 @@ class OverlayService : Service() {
             }
             ACTION_START_REVIEW -> {
                 annotationsVisible = true
-                captureAvailable = !ReviewProjection.appWindowOnly
+                clearLab()
+                captureAvailable = intent.getBooleanExtra("lab_manual_sfen", false) ||
+                    !ReviewProjection.appWindowOnly
                 clearRecognizedPieces()
                 clearUncertainSquares()
                 values = emptyList()
@@ -260,6 +300,7 @@ class OverlayService : Service() {
                 showPassive()
             }
             ACTION_TEST -> {
+                clearLab()
                 annotationsVisible = true
                 captureAvailable = true
                 clearRecognizedPieces()
@@ -270,6 +311,7 @@ class OverlayService : Service() {
                 showPassive()
             }
             ACTION_CLEAR -> {
+                clearLab()
                 clearRecognizedPieces()
                 values = emptyList()
                 clearUncertainSquares()
@@ -279,6 +321,13 @@ class OverlayService : Service() {
                 }
             }
             ACTION_UPDATE -> {
+                val preceding = labPresentation
+                if (calibrating ||
+                    (presentation?.stage == LabStage.PREVIEW &&
+                        preceding?.run?.generation == presentation.run.generation &&
+                        preceding?.stage != LabStage.PREVIEW)) return
+                labPresentation = presentation
+                labDrawValid = if (presentation == null) null else drawValid
                 if (intent.hasExtra("recognized_pieces")) readDiagnostics(intent)
                 clearUncertainSquares()
                 val usi = intent.getStringArrayListExtra("moves").orEmpty()
@@ -579,8 +628,8 @@ class OverlayService : Service() {
             // Reuse the same window. Recreating a fullscreen application
             // overlay every 4.5 seconds causes flicker and can lose the
             // window when Android briefly suspends our background service.
-            existing.setOverlayVisible(annotationsVisible && captureAvailable)
-            existing.setCandidates(values)
+            existing.setOverlayVisible(annotationsVisible && (captureAvailable || labPresentation?.run?.source == LabSource.MANUAL))
+            existing.setCandidates(values, labPresentation, labDrawValid)
             existing.setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             existing.setHandCrops(handCrops)
             existing.setUncertainSquares(uncertainSquares, uncertainDx, uncertainDy)
@@ -592,8 +641,8 @@ class OverlayService : Service() {
         }
         clearView()
         val view = CandidateOverlayView(this).apply {
-            setOverlayVisible(annotationsVisible && captureAvailable)
-            setCandidates(values)
+            setOverlayVisible(annotationsVisible && (captureAvailable || labPresentation?.run?.source == LabSource.MANUAL))
+            setCandidates(values, labPresentation, labDrawValid)
             setRecognizedPieces(recognizedPieces, recognizedDx, recognizedDy)
             setHandCrops(handCrops)
             setUncertainSquares(uncertainSquares, uncertainDx, uncertainDy)
@@ -605,6 +654,8 @@ class OverlayService : Service() {
     }
 
     private fun showCalibration() {
+        labGenerations.next()
+        clearLab()
         calibrating = true
         capturingFrame = false
         clearUncertainSquares()
@@ -624,6 +675,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         closing = true
+        clearLab()
         if (running === this) running = null
         clearControls()
         clearView()
