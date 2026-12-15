@@ -51,7 +51,7 @@ internal object SettingsTransfer {
                     "engine_hash_mb" -> (value as? Int)?.also { require(it in UsiEngineOptions.hashChoices) }
                         ?: error("Invalid hash")
                     "review_target" -> (value as? String)
-                        ?.also { require(ReviewTarget.values().any { target -> target.storageValue == it }) }
+                        ?.also { require(it in setOf("quest", "wars")) }
                         ?: error("Invalid target")
                     "sfen" -> (value as? String)?.also { require(it.length in 1..512 && it.none(Char::isISOControl)) }
                         ?: error("Invalid SFEN")
