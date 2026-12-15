@@ -10,8 +10,8 @@
         android:extractNativeLibs="true"
         android:label="${reviewAppName}"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
-        android:icon="@drawable/review_launcher"
-        android:roundIcon="@drawable/review_launcher"
+        android:icon="@drawable/review_series_shogi"
+        android:roundIcon="@drawable/review_series_shogi"
         android:supportsRtl="true">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
