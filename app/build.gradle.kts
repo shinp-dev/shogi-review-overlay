@@ -18,8 +18,8 @@ android {
             if (isQuestPreview) "将棋クエスト レビュー（安定判定検証）" else "@string/app_name"
         minSdk = 29
         targetSdk = 35
-        versionCode = 33
-        versionName = "0.4.29-quest-handoff"
+        versionCode = 34
+        versionName = "0.4.30"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -38,6 +38,7 @@ android {
 dependencies {
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
 
 // The ARM64 executable is a tracked, prebuilt artifact. No NDK, upstream
