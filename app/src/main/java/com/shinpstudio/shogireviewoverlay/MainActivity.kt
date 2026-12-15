@@ -3,6 +3,8 @@ package com.shinpstudio.shogireviewoverlay
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -168,9 +170,25 @@ class MainActivity : Activity() {
         content.addView(text("将棋レビュー", 26f))
         content.addView(text("対局後の振り返り・観戦用です。自分の対局中には使用しないでください。", 14f))
         content.addView(text("端末内のやねうら王で解析します。認識が難しい局面はSFENを手入力できます。", 13f))
-        content.addView(text("対象アプリ：将棋クエスト", 18f))
+        fun switch(message: String, key: String, default: Boolean) {
+            val view = Switch(this).apply {
+                text = message
+                isChecked = prefs.getBoolean(key, default)
+                setPadding(0, dp(8), 0, dp(8))
+                setOnCheckedChangeListener { _, checked ->
+                    prefs.edit().putBoolean(key, checked).apply()
+                    refreshOverlay()
+                }
+            }
+            content.addView(view)
+        }
+        content.addView(text("盤面・認識", 18f))
+        content.addView(text("対象アプリ：将棋クエスト"))
         button("枠セットを保存・切替") { showFramePresets() }
         content.addView(text("クエストの盤面・上下の持ち駒枠を記憶します。開始後に緑枠が出ます。位置が違う場合だけ画面上の「枠調整」を使ってください。", 13f))
+
+        switch("新DNN認識（試験版・OFFで従来方式）", "recognition_v8", true)
+        content.addView(text("新DNNでは枠調整で盤面・上持ち駒・下持ち駒を個別に調整してください。実画面で認識できない場合は従来方式へ戻せます。",13f))
 
         button("解析オーバーレイを開始", prominent = true) { requestReview() }
         val sharingGuide = if (ReviewProjection.appWindowOnly) {
@@ -186,7 +204,7 @@ class MainActivity : Activity() {
             status.text = "画面共有・枠・解析を停止しました"
         }
 
-        content.addView(text("解析設定", 18f))
+        content.addView(text("解析・表示", 18f))
         content.addView(text("設定は変更すると自動保存されます。", 13f))
         content.addView(text("手動解析の手番は画面上の上向き・下向きの駒ボタンで指定します。", 13f))
         content.addView(Switch(this).apply {
@@ -244,7 +262,6 @@ class MainActivity : Activity() {
         })
         content.addView(countSlider)
 
-        content.addView(text("オーバーレイ設定", 18f))
         content.addView(text("オーバーレイ文字サイズ"))
         val fontText = text("文字サイズ: " + OverlaySettings.fontSp(this) + "sp", 14f)
         content.addView(fontText)
@@ -260,22 +277,9 @@ class MainActivity : Activity() {
         })
         content.addView(fontSlider)
 
-        fun switch(message: String, key: String, default: Boolean) {
-            val view = Switch(this).apply {
-                text = message
-                isChecked = prefs.getBoolean(key, default)
-                setPadding(0, dp(8), 0, dp(8))
-                setOnCheckedChangeListener { _, checked ->
-                    prefs.edit().putBoolean(key, checked).apply()
-                    refreshOverlay()
-                }
-            }
-            content.addView(view)
-        }
         switch("移動矢印を表示", "arrows", true)
         switch("候補一覧を表示", "panel", true)
-        switch("新DNN認識（試験版・OFFで従来方式）", "recognition_v8", true)
-        content.addView(text("新DNNでは枠調整で盤面・上持ち駒・下持ち駒を個別に調整してください。実画面で認識できない場合は従来方式へ戻せます。",13f))
+
 
         val manualBody = expandable("SFEN手動解析")
         destination = manualBody
@@ -338,6 +342,35 @@ class MainActivity : Activity() {
                 ?: "表示状態を取得できません"
         }
         destination = content
+        content.addView(text("設定の引き継ぎ", 18f))
+        content.addView(text("盤面・持ち駒の枠や保存済みの枠セット、解析と表示の設定をまとめて移せます。同じ将棋レビューアプリで貼り付けてください。", 13f))
+        button("設定をコピー") {
+            val clipboard = getSystemService(ClipboardManager::class.java)
+            clipboard.setPrimaryClip(ClipData.newPlainText("将棋レビューの設定", SettingsTransfer.encode(prefs.all)))
+            if (Build.VERSION.SDK_INT < 33)
+                Toast.makeText(this, "設定をコピーしました", Toast.LENGTH_SHORT).show()
+        }
+        button("設定を貼り付け") {
+            val clipboard = getSystemService(ClipboardManager::class.java)
+            val clip = clipboard.primaryClip
+            val raw = if (clip != null && clip.itemCount == 1) clip.getItemAt(0).text?.toString() else null
+            val restored = raw?.let { runCatching { SettingsTransfer.decode(it) }.getOrNull() }
+            if (restored == null) {
+                AlertDialog.Builder(this).setTitle("設定を貼り付け")
+                    .setMessage("将棋レビューの設定が見つからないか、内容が正しくありません。今の設定は変更していません。")
+                    .setPositiveButton("閉じる", null).show()
+            } else {
+                AlertDialog.Builder(this).setTitle("設定を復元しますか？")
+                    .setMessage("今の設定と座標を置き換え、実行中の解析を停止します。今の設定を残したい場合は先にコピーしてください。")
+                    .setPositiveButton("復元") { _, _ ->
+                        OverlayService.stopAll(this)
+                        SettingsTransfer.restore(prefs, restored)
+                        Toast.makeText(this, "設定を復元しました", Toast.LENGTH_SHORT).show()
+                        recreate()
+                    }
+                    .setNegativeButton("キャンセル", null).show()
+            }
+        }
         groupCards(content)
         scroll.isFillViewport = true
         scroll.fitsSystemWindows = true
