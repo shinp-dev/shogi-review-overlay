@@ -97,6 +97,7 @@ internal object QuestAutoReview {
         private var pendingFrame: Frame? = null
         private var pendingSince: Long? = null
         private var lastFrameToken: Long? = null
+        private var deferredRevision: Long? = null
         @Volatile var revision: Long = 0
             private set
 
@@ -140,14 +141,32 @@ internal object QuestAutoReview {
             val square get() = frame.square
         }
 
+        private fun ready(now: Long): Boolean =
+            frame != null && !claimed && pendingSince == null && samples >= 2 && now - since >= 160
+
+        // Only arm an immediate probe if a regular observation already found
+        // this exact revision ready while the previous scan was still busy.
+        fun deferIfReady(now: Long) { deferredRevision = revision.takeIf { ready(now) } }
+        fun clearDeferred() { deferredRevision = null }
+
+        // This consumes only the request for a fresh probe, not the position.
+        // The caller must re-observe the latest image before taking a ticket.
+        fun takeDeferredProbe(now: Long): Boolean {
+            val deferred = deferredRevision
+            deferredRevision = null
+            return deferred != null && deferred == revision && ready(now)
+        }
+
         fun takeStable(now: Long): Ticket? {
+            if (!ready(now)) return null
             val current = frame ?: return null
-            if (claimed || pendingSince != null || samples < 2 || now - since < 160) return null
+            clearDeferred()
             claimed = true
             return Ticket(revision, current)
         }
 
         fun reset() {
+            clearDeferred()
             lastFrameToken = null
             frame = null
             since = 0

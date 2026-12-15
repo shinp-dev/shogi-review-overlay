@@ -72,11 +72,22 @@ class ReviewCaptureService : Service() {
     private fun sendOverlay(intent: Intent, ticket: QuestAutoReview.Follow.Ticket? = null, revision: Long = captureRevision) {
         if (valid(ticket, revision)) OverlayService.deliver(intent, overlayEpoch) { valid(ticket, revision) }
     }
-    private fun finishScan() {
+    private fun finishScan(completedAuto: CaptureRequest? = null) {
         busy.set(false)
         sendOverlay(Intent(this, OverlayService::class.java).apply {
             action = ACTION_SCAN_STATE
         })
+        val revision = completedAuto?.takeIf { it.ticket != null }?.revision ?: return
+        main.post {
+            // A different projection, manual scan, calibration, or an already
+            // queued probe must own the next attempt instead of this callback.
+            if (!autoReview || !valid(null, revision) || busy.get() || pendingCapture != null ||
+                OverlayService.isCalibrating() || !captureReady()) return@post
+            if (!autoFollow.takeDeferredProbe(SystemClock.elapsedRealtime())) return@post
+            val probe = CaptureRequest(probe = true)
+            pendingCapture = probe
+            attachCapture(probe)
+        }
     }
     // The delay, listener, timeout, and cleanup all run on the main thread.
     private var pendingCapture: CaptureRequest? = null
@@ -337,14 +348,21 @@ class ReviewCaptureService : Service() {
                 action = OverlayService.ACTION_CLEAR
             })
         }
-        if (frame == null) return
+        if (frame == null) {
+            autoFollow.clearDeferred()
+            return
+        }
         pendingPublication?.let { (ticket, publish) ->
             if (valid(ticket) && ticket.frame.matches(frame)) {
                 pendingPublication = null
                 publish()
             }
         }
-        if (busy.get()) return
+        if (busy.get()) {
+            autoFollow.deferIfReady(now)
+            return
+        }
+        autoFollow.clearDeferred()
         val ticket = autoFollow.takeStable(now) ?: return
         if (busy.compareAndSet(false, true)) beginCapture(ticket)
     }
@@ -426,7 +444,7 @@ class ReviewCaptureService : Service() {
                     }
                 } finally {
                     bitmap.recycle()
-                    finishScan()
+                    finishScan(request)
                 }
             }
             ownedBitmap = null
