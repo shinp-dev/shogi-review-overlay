@@ -17,8 +17,6 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
@@ -32,14 +30,13 @@ import android.widget.Toast
 class MainActivity : Activity() {
     private lateinit var sfenInput: EditText
     private lateinit var status: TextView
+    private var manualGeneration = 0L
 
     private fun dp(amount: Int): Int = (amount * resources.displayMetrics.density).toInt()
 
     private fun showFramePresets() {
         val presets = OverlaySettings.framePresets(this)
-        val targetLabel = if (OverlaySettings.target(this) == ReviewTarget.SHOGI_QUEST)
-            "将棋クエスト" else "将棋ウォーズ"
-        val title = "$targetLabel の枠セット"
+        val title = "将棋クエストの枠セット"
         val builder = AlertDialog.Builder(this).setTitle(title)
             .setPositiveButton("今の枠を保存") { _, _ -> saveCurrentFrames() }
             .setNegativeButton("閉じる", null)
@@ -119,6 +116,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        OverlaySettings.migrateToQuest(this)
         val prefs = OverlaySettings.preferences(this)
         val scroll = ScrollView(this)
         val content = LinearLayout(this).apply {
@@ -170,40 +168,13 @@ class MainActivity : Activity() {
         content.addView(text("将棋レビュー", 26f))
         content.addView(text("対局後の振り返り・観戦用です。自分の対局中には使用しないでください。", 14f))
         content.addView(text("端末内のやねうら王で解析します。認識が難しい局面はSFENを手入力できます。", 13f))
-        content.addView(text("対象アプリ", 18f))
-        val targetSelector = RadioGroup(this).apply {
-            orientation = if (resources.configuration.screenWidthDp < 360 || resources.configuration.fontScale >= 1.3f) RadioGroup.VERTICAL else RadioGroup.HORIZONTAL
-            val wars = RadioButton(this@MainActivity).apply {
-                id = View.generateViewId()
-                text = "将棋ウォーズ"
-            }
-            val quest = RadioButton(this@MainActivity).apply {
-                id = View.generateViewId()
-                text = "将棋クエスト"
-            }
-            addView(wars)
-            addView(quest)
-            check(if (OverlaySettings.target(this@MainActivity) == ReviewTarget.SHOGI_QUEST)
-                quest.id else wars.id)
-            setOnCheckedChangeListener { _, checked ->
-                val selected = if (checked == quest.id) ReviewTarget.SHOGI_QUEST
-                    else ReviewTarget.SHOGI_WARS
-                if (selected != OverlaySettings.target(this@MainActivity)) {
-                    OverlaySettings.setTarget(this@MainActivity, selected)
-                    // Never transfer a Wars capture / candidate position to Quest.
-                    OverlayService.stopAll(this@MainActivity)
-                    if (::status.isInitialized)
-                        status.text = "対象アプリを切り替えました。「盤面解析を開始」を押してください。"
-                }
-            }
-        }
-        content.addView(targetSelector)
+        content.addView(text("対象アプリ：将棋クエスト", 18f))
         button("枠セットを保存・切替") { showFramePresets() }
-        content.addView(text("盤面位置はアプリ別に記憶します。開始後に緑枠が出ます。位置が違う場合だけ画面上の「枠調整」を使ってください。", 13f))
+        content.addView(text("クエストの盤面・上下の持ち駒枠を記憶します。開始後に緑枠が出ます。位置が違う場合だけ画面上の「枠調整」を使ってください。", 13f))
 
         button("解析オーバーレイを開始", prominent = true) { requestReview() }
         val sharingGuide = if (ReviewProjection.appWindowOnly) {
-            "共有画面で将棋アプリを選び、全画面で開いてください。"
+            "共有画面で将棋クエストを選び、全画面で開いてください。"
         } else {
             "画面共有を許可して振り返り・観戦画面を開いてください。"
         }
@@ -218,18 +189,23 @@ class MainActivity : Activity() {
         content.addView(text("解析設定", 18f))
         content.addView(text("設定は変更すると自動保存されます。", 13f))
         content.addView(text("手動解析の手番は画面上の上向き・下向きの駒ボタンで指定します。", 13f))
-        val thinkLabel = text("解析時間: " + prefs.getInt("think_ms", 1200) + "ms（400〜3000ms）")
-        content.addView(thinkLabel)
-        val thinkSlider = SeekBar(this).apply {
-            max = 13
-            progress = ((prefs.getInt("think_ms", 1200) - 400) / 200).coerceIn(0, 13)
-        }
-        thinkSlider.setOnSeekBarChangeListener(changeListener { value ->
-            val millis = 400 + value * 200
-            prefs.edit().putInt("think_ms", millis).apply()
-            thinkLabel.text = "解析時間: " + millis + "ms（400〜3000ms）"
+        content.addView(Switch(this).apply {
+            text = "クイック：従来エンジンで300ms"
+            isChecked = LabEngines.quick(this@MainActivity)
+            setOnCheckedChangeListener { _, enabled -> LabEngines.setQuick(this@MainActivity, enabled) }
         })
-        content.addView(thinkSlider)
+
+        content.addView(Switch(this).apply {
+            text = "レビューに11miniを使う（1秒）"
+            isEnabled = LabEngines.miniAvailable(Build.VERSION.SDK_INT)
+            isChecked = LabEngines.miniRequested(this@MainActivity) && isEnabled
+            setOnCheckedChangeListener { _, enabled ->
+                LabEngines.setMini(this@MainActivity, enabled)
+            }
+        })
+        content.addView(text(if (LabEngines.miniAvailable(Build.VERSION.SDK_INT))
+            "通常は従来エンジン。クイックでは11miniを使いません。定跡は共通で、11miniが起動しない場合は従来エンジンに戻ります。"
+            else "11miniはAndroid 14以上に対応します。", 13f))
 
         fun engineChoice(label: String, key: String, choices: List<Int>, initial: Int, unit: String) {
             val valueText = text(label + ": " + initial + unit, 14f)
@@ -241,17 +217,20 @@ class MainActivity : Activity() {
             slider.setOnSeekBarChangeListener(changeListener { index ->
                 val selected = choices[index.coerceIn(0, choices.lastIndex)]
                 prefs.edit().putInt(key, selected).apply()
+                OverlayService.invalidateLab()
                 valueText.text = label + ": " + selected + unit
             })
             content.addView(slider)
         }
+        engineChoice("従来エンジンの通常探索時間", "think_ms", (400..3000 step 200).toList(),
+            LabEngines.materialBudget(prefs.getInt("think_ms", 1200)), "ms")
         engineChoice("探索スレッド数", "engine_threads", UsiEngineOptions.threadChoices,
             OverlaySettings.threads(this), "")
         engineChoice("探索Hash", "engine_hash_mb", UsiEngineOptions.hashChoices,
             OverlaySettings.hashMb(this), " MB")
         content.addView(text("高い設定は発熱・電池消費・メモリ使用量が増えます。変更は次回の探索から反映します。", 13f))
 
-        content.addView(text("候補数（1〜3）"))
+        content.addView(text("候補数（A・定跡は1〜3、B探索は最大3手）"))
         val countText = text("候補: " + OverlaySettings.count(this), 14f)
         content.addView(countText)
         val countSlider = SeekBar(this).apply {
@@ -260,6 +239,7 @@ class MainActivity : Activity() {
         }
         countSlider.setOnSeekBarChangeListener(changeListener { value ->
             prefs.edit().putInt("count", value + 1).apply()
+            OverlayService.invalidateLab()
             countText.text = "候補: " + (value + 1)
         })
         content.addView(countSlider)
@@ -320,6 +300,13 @@ class MainActivity : Activity() {
         manualBody.addView(sfenInput, LinearLayout.LayoutParams(-1, -2))
         button("初期局面を入力") { sfenInput.setText(Sfen.INITIAL) }
 
+        sfenInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                if (OverlayService.labGenerations.invalidate(manualGeneration)) OverlayService.invalidateLab()
+            }
+            override fun afterTextChanged(s: android.text.Editable?) = Unit
+        })
         button("候補を計算・表示") { calculateAndShow() }
 
         val advanced = expandable("詳細設定・動作確認")
@@ -497,35 +484,75 @@ class MainActivity : Activity() {
             status.text = "SFENを確認してください: " + error.message
             return
         }
-        OverlaySettings.preferences(this).edit().putString("sfen", text).apply()
-        if (!startOverlay(OverlayService.ACTION_START_REVIEW)) return
+        if (OverlayService.isCalibrating()) return
+        val legal = ShogiRules.legalMoves(position)
+        if (legal.isEmpty()) {
+            status.text = "合法手がありません。王手・終局を確認してください。"
+            return
+        }
+        val acceptedAt = android.os.SystemClock.elapsedRealtime()
+        val prefs = OverlaySettings.preferences(this)
+        prefs.edit().putString("sfen", text).apply()
+        if (!startOverlay(OverlayService.ACTION_START_REVIEW) {
+                putExtra("lab_manual_sfen", true)
+            }) return
         val session = OverlayService.sessionEpoch()
-        status.text = "やねうら王で探索中..."
+        val generation = OverlayService.labGenerations.next()
+        manualGeneration = generation
         val count = OverlaySettings.count(this)
+        val accepted = LabRun(generation, LabSource.MANUAL, acceptedAt, LabEngines.thinkMillis(this),
+            minOf(count, legal.size))
+        fun current() = session == OverlayService.sessionEpoch() &&
+            OverlayService.labGenerations.isCurrent(generation) && !OverlayService.isCalibrating()
+        status.text = "やねうら王で探索中..."
+        val millis = accepted.budgetMs
+        fun show(candidates: List<Candidate>, stage: LabStage, heading: String) {
+            if (!current()) return
+            OverlayService.deliverLab(Intent(this, OverlayService::class.java).apply {
+                action = OverlayService.ACTION_UPDATE
+                putStringArrayListExtra("moves", ArrayList(candidates.map { it.move.usi() }))
+                putStringArrayListExtra("labels", ArrayList(candidates.map { it.label }))
+                putExtra("scores", candidates.map { it.score }.toIntArray())
+            }, session, LabPresentation(accepted, stage)) { current() }
+            status.text = heading + "\n" + candidates.mapIndexed { i, candidate ->
+                (i + 1).toString() + ". " + candidate.label +
+                    "  " + formatEngineScore(candidate.score)
+            }.joinToString("\n")
+        }
         Thread {
             try {
-                val candidates = UsiEngine(this).analyze(text, position, count, OverlaySettings.preferences(this).getInt("think_ms", 1200))
-                runOnUiThread {
-                    if (session != OverlayService.sessionEpoch()) return@runOnUiThread
-                    if (candidates.isEmpty()) {
-                        status.text = "合法手がありません。王手・終局を確認してください。"
-                        return@runOnUiThread
-                    }
-                    OverlayService.deliver(Intent(this, OverlayService::class.java).apply {
-                        action = OverlayService.ACTION_UPDATE
-                        putStringArrayListExtra("moves", ArrayList(candidates.map { it.move.usi() }))
-                        putStringArrayListExtra("labels", ArrayList(candidates.map { it.label }))
-                        putExtra("scores", candidates.map { it.score }.toIntArray())
-                    }, session)
-                    status.text = "やねうら王Material評価値\n" +
-                        candidates.mapIndexed { i, candidate ->
-                            (i + 1).toString() + ". " + candidate.label +
-                                "  " + formatEngineScore(candidate.score)
-                        }.joinToString("\n")
-                }
+                var finalStage = LabStage.FINAL
+                val candidates = UsiEngine(this).analyze(text, position, count, millis,
+                    onProgress = { v -> runOnUiThread { show(v, LabStage.PREVIEW, "暫定（探索中）") } },
+                    legalMoves = legal, isCurrent = { current() }, onFinalKind = { finalStage = it },
+                    runId = accepted.generation,
+                    onFallback = {
+                        runOnUiThread {
+                            if (current()) {
+                                OverlayService.deliver(Intent(this, OverlayService::class.java).apply {
+                                    action = OverlayService.ACTION_CLEAR
+                                }, session) { current() }
+                                status.text = "11miniを使えなかったため従来エンジンで探索中..."
+                            }
+                        }
+                    })
+                val metrics = LabEngines.lastRun
+                runOnUiThread { show(candidates, finalStage, metrics) }
             } catch (error: Exception) {
-                runOnUiThread { status.text = "解析失敗: " + error.message }
+                runOnUiThread {
+                    if (current()) {
+                        OverlayService.deliver(Intent(this, OverlayService::class.java).apply {
+                            action = OverlayService.ACTION_CLEAR
+                        }, session) { current() }
+                        status.text = "解析失敗: " + error.message
+                    }
+                }
             }
         }.start()
+    }
+
+    override fun onDestroy() {
+        OverlayService.labGenerations.invalidate(manualGeneration)
+        super.onDestroy()
     }
 }

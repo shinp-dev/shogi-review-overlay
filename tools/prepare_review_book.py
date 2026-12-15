@@ -61,6 +61,22 @@ def main(out):
     out = Path(out).resolve()
     CACHE.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
+    # An exact fixture from this converter/input pair avoids regenerating a
+    # 348 MB intermediate. Ordinary builds still follow upstream unchanged.
+    prebuilt = os.environ.get("SHOGI_LAB_BOOK_SQLITE")
+    if prebuilt:
+        db = Path(prebuilt)
+        if digest(db) != "2e174dc1f0976adbcab9870fc23b4034a3ca4050e42668b01f6a4e97d8c60303":
+            raise RuntimeError("Lab opening-book SHA-256 mismatch")
+        verify(db)
+        dst = out / "review-book-v2.sqlite"
+        try:
+            dst.unlink(missing_ok=True)
+            os.link(db, dst)
+        except OSError:
+            shutil.copyfile(db, dst)
+        (out / "review-book-license.txt").write_text(NOTICE, encoding="utf-8")
+        return
     archive = CACHE / "new_petabook_20250505c.7z"
     if not archive.is_file() or digest(archive) != SHA256:
         part = archive.with_suffix(".part")

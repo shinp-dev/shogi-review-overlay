@@ -5,17 +5,21 @@ plugins {
     id("com.android.application")
 }
 
+val isQuestPreview = providers.gradleProperty("questPreview").isPresent
 val reviewBookAssets = layout.buildDirectory.dir("generated/reviewBook/assets")
 
 android {
     namespace = "com.shinpstudio.shogireviewoverlay"
     compileSdk = 37
     defaultConfig {
-        applicationId = "com.shinpstudio.shogireviewoverlay"
+        applicationId = if (isQuestPreview)
+            "com.shinpstudio.shogireviewoverlay.queststabilitypreview" else "com.shinpstudio.shogireviewoverlay"
+        manifestPlaceholders["reviewAppName"] =
+            if (isQuestPreview) "将棋クエスト レビュー（安定判定検証）" else "@string/app_name"
         minSdk = 29
         targetSdk = 35
-        versionCode = 29
-        versionName = "0.4.25"
+        versionCode = 33
+        versionName = "0.4.29-quest-handoff"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -23,7 +27,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            keepDebugSymbols += "**/libshogi_engine.so"
+            keepDebugSymbols += listOf("**/libshogi_engine.so", "**/libshogi_11mini.so")
         }
     }
     compileOptions {
@@ -71,6 +75,8 @@ val prepareReviewBook = tasks.register<Exec>("prepareReviewBook") {
     val prepare = rootProject.file("tools/prepare_review_book.py")
     val converter = rootProject.file("tools/convert_review_book.py")
     inputs.files(prepare, converter)
+    providers.environmentVariable("SHOGI_LAB_BOOK_SQLITE").orNull?.let { inputs.file(it) }
+
     outputs.dir(reviewBookAssets)
     workingDir(rootProject.projectDir)
     val python = providers.environmentVariable("SHOGI_BOOK_PYTHON").orElse("python")

@@ -60,6 +60,10 @@ class ReviewCaptureService : Service() {
     @Volatile private var stopped = false
     private var overlayEpoch = 0L
     @Volatile private var captureRevision = 0L
+    @Volatile private var labGeneration = 0L
+    private fun invalidateCaptureLab() {
+        if (OverlayService.labGenerations.invalidate(labGeneration)) labGeneration = 0L
+    }
 
     private fun valid(ticket: QuestAutoReview.Follow.Ticket?, revision: Long = captureRevision): Boolean =
         !stopped && overlayEpoch == OverlayService.sessionEpoch() && revision == captureRevision &&
@@ -68,11 +72,22 @@ class ReviewCaptureService : Service() {
     private fun sendOverlay(intent: Intent, ticket: QuestAutoReview.Follow.Ticket? = null, revision: Long = captureRevision) {
         if (valid(ticket, revision)) OverlayService.deliver(intent, overlayEpoch) { valid(ticket, revision) }
     }
-    private fun finishScan() {
+    private fun finishScan(completedAuto: CaptureRequest? = null) {
         busy.set(false)
         sendOverlay(Intent(this, OverlayService::class.java).apply {
             action = ACTION_SCAN_STATE
         })
+        val revision = completedAuto?.takeIf { it.ticket != null }?.revision ?: return
+        main.post {
+            // A different projection, manual scan, calibration, or an already
+            // queued probe must own the next attempt instead of this callback.
+            if (!autoReview || !valid(null, revision) || busy.get() || pendingCapture != null ||
+                OverlayService.isCalibrating() || !captureReady()) return@post
+            if (!autoFollow.takeDeferredProbe(SystemClock.elapsedRealtime())) return@post
+            val probe = CaptureRequest(probe = true)
+            pendingCapture = probe
+            attachCapture(probe)
+        }
     }
     // The delay, listener, timeout, and cleanup all run on the main thread.
     private var pendingCapture: CaptureRequest? = null
@@ -89,6 +104,7 @@ class ReviewCaptureService : Service() {
             val calibrating = OverlayService.isCalibrating()
             if (calibrating && !wasCalibrating) {
                 autoFollow.reset()
+                lastProbe = null
                 pendingPublication = null
             }
             wasCalibrating = calibrating
@@ -106,6 +122,7 @@ class ReviewCaptureService : Service() {
         val ticket: QuestAutoReview.Follow.Ticket? = null,
     ) {
         val revision = captureRevision
+        val searchGeneration = if (probe) 0L else labGeneration
         val start = Runnable { attachCapture(this) }
         val timeout = Runnable { grabFrame(this, timedOut = true) }
         var attachedAt = 0L
@@ -114,6 +131,18 @@ class ReviewCaptureService : Service() {
     private var activeTarget: ReviewTarget? = null
     private var stateRevision = -1L
     private var lastState: ShogiPosition? = null
+    private data class AutoProfile(
+        val engine: LabEngine, val count: Int, val millis: Int, val threads: Int, val hash: Int,
+        val v8: Boolean, val cropMargin: Int,
+    )
+    private data class AutoResult(
+        val sfen: String, val values: List<Candidate>, val stage: LabStage, val diagnostics: Intent,
+    )
+    // Used only on the scan worker. Cleared on capture changes and manual scans.
+    private val recentAuto = QuestReviewReuse<AutoProfile, AutoResult>()
+    // Main thread only. Android can retain one app-window Image across multiple polls.
+    private data class ProbeMemo(val revision: Long, val timestamp: Long, val frame: QuestAutoReview.Frame?)
+    private var lastProbe: ProbeMemo? = null
     private lateinit var recognizer: ShogiScreenRecognizer
     private lateinit var engine: UsiEngine
     private var requestedTurn = Side.BLACK
@@ -234,7 +263,9 @@ class ReviewCaptureService : Service() {
 
     private fun onAppAvailabilityChanged(availability: AppWindowCapture.Availability) {
         captureRevision++
+        invalidateCaptureLab()
         autoFollow.reset()
+        lastProbe = null
         pendingPublication = null
         pendingCapture?.let { request ->
             endCapture(request)
@@ -280,11 +311,19 @@ class ReviewCaptureService : Service() {
         val bytes = plane.buffer
         val base = bytes.position()
         val overlay = if (withOverlay) OverlayService.probeOverlay(rect) else null
-        return QuestAutoReview.read(rect.left, rect.top, rect.right, rect.bottom, overlay) { x, y ->
+        val mark = QuestAutoReview.read(rect.left, rect.top, rect.right, rect.bottom, overlay) { x, y ->
             val at = base + y * plane.rowStride + x * plane.pixelStride
             ((bytes.get(at).toInt() and 255) shl 16) or
                 ((bytes.get(at + 1).toInt() and 255) shl 8) or (bytes.get(at + 2).toInt() and 255)
-        }
+        } ?: return null
+        // App-window frames do not include our own guidance/candidate HUD.
+        // On full-display capture, the HUD is hidden only for the actual scan;
+        // comparing exact tray pixels between visible and hidden would reject it.
+        // Keep the legacy marker check and validated inventory on that path.
+        if (appWindow == null) return mark
+        val hands = OverlayService.captureHands(image.width, image.height) ?: return null
+        val markAndHands = QuestCaptureFingerprint.regions(image, hands.first, hands.second) ?: return null
+        return mark.copy(hands = markAndHands)
     }
 
     // Main thread only: coalesce updates and request an immediate fresh probe.
@@ -300,22 +339,30 @@ class ReviewCaptureService : Service() {
         }
     }
 
-    private fun observeProbe(frame: QuestAutoReview.Frame?) {
+    private fun observeProbe(frame: QuestAutoReview.Frame?, frameToken: Long) {
         val now = SystemClock.elapsedRealtime()
-        if (autoFollow.observe(frame, now)) {
+        if (autoFollow.observe(frame, now, frameToken)) {
+            invalidateCaptureLab()
             pendingPublication = null
             sendOverlay(Intent(this, OverlayService::class.java).apply {
                 action = OverlayService.ACTION_CLEAR
             })
         }
-        if (frame == null) return
+        if (frame == null) {
+            autoFollow.clearDeferred()
+            return
+        }
         pendingPublication?.let { (ticket, publish) ->
             if (valid(ticket) && ticket.frame.matches(frame)) {
                 pendingPublication = null
                 publish()
             }
         }
-        if (busy.get()) return
+        if (busy.get()) {
+            autoFollow.deferIfReady(now)
+            return
+        }
+        autoFollow.clearDeferred()
         val ticket = autoFollow.takeStable(now) ?: return
         if (busy.compareAndSet(false, true)) beginCapture(ticket)
     }
@@ -340,8 +387,15 @@ class ReviewCaptureService : Service() {
             return
         }
         if (request.probe) {
+            val timestamp = image.timestamp
             val frame = try {
-                probeBoard(image, OverlayService.captureBoard(image.width, image.height), withOverlay = sharedApp == null)
+                val previous = lastProbe
+                if (previous != null && previous.revision == request.revision && previous.timestamp == timestamp)
+                    previous.frame
+                else probeBoard(image, OverlayService.captureBoard(image.width, image.height),
+                    withOverlay = sharedApp == null).also {
+                    lastProbe = ProbeMemo(request.revision, timestamp, it)
+                }
             } catch (e: Exception) {
                 Log.w("ShogiOverlay", "Quest board probe failed", e)
                 null
@@ -349,7 +403,7 @@ class ReviewCaptureService : Service() {
                 if (sharedApp == null) image.close()
                 endCapture(request)
             }
-            observeProbe(frame)
+            observeProbe(frame, timestamp)
             return
         }
 
@@ -367,6 +421,10 @@ class ReviewCaptureService : Service() {
             }
             val target = OverlaySettings.target(this)
             val handFrames = OverlayService.captureHands(image.width, image.height)
+            val imageKey = if (request.ticket != null && handFrames != null && OverlaySettings.useV8(this))
+                QuestCaptureFingerprint.regions(image,
+                    QuestCaptureFingerprint.paddedBoard(geometry, image.width, image.height),
+                    handFrames.first, handFrames.second) else null
             val p = image.planes[0]
             val raw = Bitmap.createBitmap(p.rowStride / p.pixelStride, image.height, Bitmap.Config.ARGB_8888)
             ownedBitmap = raw
@@ -378,7 +436,7 @@ class ReviewCaptureService : Service() {
             val turn = requestedTurn
             work.execute {
                 try {
-                    scan(bitmap, geometry, target, handFrames, turn, request.ticket, request.revision)
+                    scan(bitmap, geometry, target, handFrames, turn, request.ticket, request.revision, request.searchGeneration, imageKey)
                 } catch (error: Exception) {
                     Log.e("ShogiOverlay", "Review scan failed", error)
                     if (request.ticket == null && valid(null, request.revision)) {
@@ -386,7 +444,7 @@ class ReviewCaptureService : Service() {
                     }
                 } finally {
                     bitmap.recycle()
-                    finishScan()
+                    finishScan(request)
                 }
             }
             ownedBitmap = null
@@ -410,6 +468,7 @@ class ReviewCaptureService : Service() {
             if (ticket == null) appWindow?.let { saveStatus(appCaptureStatus(it.availability)) }
             return
         }
+        labGeneration = OverlayService.labGenerations.next()
         val request = CaptureRequest(ticket = ticket)
         pendingCapture = request
         if (appWindow != null) {
@@ -469,10 +528,13 @@ class ReviewCaptureService : Service() {
     private fun scan(
         bitmap: Bitmap, geometry: BoardRect, capturedTarget: ReviewTarget,
         handFrames: Pair<BoardRect,BoardRect>?, selectedTurn: Side, ticket: QuestAutoReview.Follow.Ticket?,
-        revision: Long,
+        revision: Long, searchGeneration: Long, imageKey: String?,
     ) {
-        fun current() = valid(ticket, revision)
-        fun sendResult(intent: Intent) = sendOverlay(intent, ticket, revision)
+        fun current() = valid(ticket, revision) &&
+            OverlayService.labGenerations.isCurrent(searchGeneration) && !OverlayService.isCalibrating()
+        fun sendResult(intent: Intent) {
+            if (current()) OverlayService.deliver(intent, overlayEpoch) { current() }
+        }
 
         if (!current() || OverlayService.isCalibrating() ||
             OverlaySettings.target(this) != capturedTarget) return
@@ -482,6 +544,7 @@ class ReviewCaptureService : Service() {
             activeTarget = selected
             stateRevision = revision
             lastState = null
+            recentAuto.clear()
             recognizer.clearCache()
             if (targetChanged) sendResult(Intent(this, OverlayService::class.java).apply {
                 action = OverlayService.ACTION_CLEAR
@@ -492,6 +555,44 @@ class ReviewCaptureService : Service() {
             if (!current()) return
             if (ticket == null) saveStatus(text, revision)
             else prefs.edit().putString("last_auto_status", text).apply()
+        }
+        if (ticket == null) recentAuto.clear()
+        val count = OverlaySettings.count(this)
+        val millis = LabEngines.thinkMillis(this)
+        val profile = AutoProfile(LabEngines.selected(this), count, millis,
+            OverlaySettings.threads(this), OverlaySettings.hashMb(this),
+            OverlaySettings.useV8(this), prefs.getInt("crop_margin_pct", 8))
+        fun publishChecked(action: () -> Unit) {
+            if (!current()) return
+            if (ticket == null) action()
+            else queuePublication(ticket, revision) { if (current()) action() }
+        }
+        fun show(values: List<Candidate>, stage: LabStage, diagnostics: Intent, run: LabRun) {
+            if (!current()) return
+            val intent = Intent(this, OverlayService::class.java).apply {
+                action = OverlayService.ACTION_UPDATE
+                putStringArrayListExtra("moves", ArrayList(values.map { it.move.usi() }))
+                putStringArrayListExtra("labels", ArrayList(values.map { it.label }))
+                putExtra("scores", values.map { it.score }.toIntArray())
+                if (stage != LabStage.PREVIEW && ticket != null) putExtras(diagnostics)
+            }
+            OverlayService.deliverLab(intent, overlayEpoch, LabPresentation(run, stage)) { current() }
+        }
+        fun publishCached(saved: AutoResult, alignment: Pair<Int, Int>? = null) {
+            val run = LabRun(searchGeneration, LabSource.CAPTURE, SystemClock.elapsedRealtime(), millis)
+            publishChecked {
+                alignment?.let { OverlaySettings.saveAlignment(this, it.first, it.second) }
+                show(saved.values, saved.stage, saved.diagnostics, run)
+                prefs.edit().putString("last_auto_sfen", saved.sfen).apply()
+                status("同じ局面の候補を再表示: " + saved.values.joinToString { it.label })
+            }
+        }
+        if (ticket != null && profile.v8) {
+            recentAuto.exact(revision, profile, imageKey, ticket.square)?.let {
+                Log.i("ShogiPerf", "auto_reuse=recognition_and_search")
+                publishCached(it)
+                return
+            }
         }
         val recognitionStarted = SystemClock.elapsedRealtime()
         val state = try {
@@ -544,48 +645,48 @@ class ReviewCaptureService : Service() {
         }
         val sfen = ReviewStateTracker.format(position)
         if (!current()) return
-        val searchStarted = SystemClock.elapsedRealtime()
-        fun resultIntent(values: List<Candidate>, provisional: Boolean) =
-            Intent(this, OverlayService::class.java).apply {
-                action = OverlayService.ACTION_UPDATE
-                putStringArrayListExtra("moves", ArrayList(values.map { it.move.usi() }))
-                putStringArrayListExtra("labels", ArrayList(values.map {
-                    if (provisional) "暫 " + it.label else it.label
-                }))
-                putExtra("scores", values.map { it.score }.toIntArray())
+        // Grid/cell repair consults pixels beyond the nominal sampling window.
+        // Confirm recognition again before reusing its engine result.
+        val reusableImageKey = imageKey.takeIf { profile.v8 && !state.gridOrCellRepair }
+        if (ticket != null) {
+            recentAuto.position(revision, profile, sfen)?.let {
+                Log.i("ShogiPerf", "auto_reuse=search")
+                val rebound = it.copy(diagnostics = diagnostics)
+                recentAuto.record(revision, profile, reusableImageKey, ticket.square, sfen, rebound)
+                lastState = position
+                publishCached(rebound, state.offsetX to state.offsetY)
+                return
             }
+        }
+        val run = LabRun(searchGeneration, LabSource.CAPTURE, SystemClock.elapsedRealtime(),
+            millis, minOf(count, legalMoves.size))
         try {
+            var finalStage = LabStage.FINAL
             val values = engine.analyze(
-                sfen, position, OverlaySettings.count(this),
-                prefs.getInt("think_ms", 1200),
-                onProgress = { preview ->
-                    if (current() && !OverlayService.isCalibrating()) {
-                        val updated = resultIntent(preview, true)
-                        val publish: () -> Unit = {
-                            Log.i("ShogiPerf", "preview_ms=${SystemClock.elapsedRealtime() - searchStarted}")
-                            sendResult(updated)
-                        }
-                        if (ticket == null) publish()
-                        else queuePublication(ticket, revision, publish)
+                sfen, position, count, run.budgetMs,
+                onProgress = { preview -> publishChecked { show(preview, LabStage.PREVIEW, diagnostics, run) } },
+                legalMoves = legalMoves, isCurrent = { current() },
+                onFinalKind = { finalStage = it }, runId = run.generation,
+                onFallback = {
+                    if (current()) {
+                        main.post { if (current()) pendingPublication = null }
+                        sendResult(diagnostics)
                     }
-                },
-                legalMoves = legalMoves
+                }
             )
-            val updated = resultIntent(values, false).apply {
-                if (ticket != null) putExtras(diagnostics)
-            }
-            if (!current() || OverlayService.isCalibrating()) return
+            if (!current()) return
             lastState = position
-            val publish: () -> Unit = {
+            if (ticket != null && finalStage != LabStage.FALLBACK)
+                recentAuto.record(revision, profile, reusableImageKey, ticket.square, sfen,
+                    AutoResult(sfen, values, finalStage, diagnostics))
+            publishChecked {
                 OverlaySettings.saveAlignment(this, state.offsetX, state.offsetY)
-                sendResult(updated)
+                show(values, finalStage, diagnostics, run)
                 prefs.edit().putString("last_auto_sfen", sfen).apply()
                 status("認識・探索成功: " + values.joinToString { it.label })
-                Log.i("ShogiPerf", "final_ms=${SystemClock.elapsedRealtime() - searchStarted}")
             }
-            if (ticket == null) publish()
-            else queuePublication(ticket, revision, publish)
         } catch (error: Exception) {
+            if (!current()) return
             if (ticket == null) sendResult(diagnostics)
             else main.post {
                 if (current()) {
@@ -623,6 +724,7 @@ class ReviewCaptureService : Service() {
 
     override fun onDestroy() {
         stopped = true
+        invalidateCaptureLab()
         if (running === this) running = null
         pendingCapture?.let(::endCapture)
         main.removeCallbacksAndMessages(null)
