@@ -18,8 +18,8 @@ android {
             if (isQuestPreview) "将棋クエスト レビュー（安定判定検証）" else "@string/app_name"
         minSdk = 29
         targetSdk = 35
-        versionCode = 34
-        versionName = "0.4.30"
+        versionCode = 35
+        versionName = "0.4.31"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
