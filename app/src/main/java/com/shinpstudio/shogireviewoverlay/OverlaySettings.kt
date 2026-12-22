@@ -1,6 +1,7 @@
 package com.shinpstudio.shogireviewoverlay
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.RectF
 
 data class BoardRect(val left: Float, val top: Float, val width: Float, val height: Float) {
@@ -38,10 +39,7 @@ data class BoardRect(val left: Float, val top: Float, val width: Float, val heig
     }
 }
 
-enum class ReviewTarget(val storageValue: String) {
-    SHOGI_WARS("wars"),
-    SHOGI_QUEST("quest")
-}
+enum class ReviewTarget { SHOGI_QUEST }
 
 /** Quest defaults in normalized overlay-viewport coordinates (portrait). */
 internal object QuestReviewFrameDefaults {
@@ -59,42 +57,35 @@ object OverlaySettings {
     fun preferences(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    fun target(context: Context): ReviewTarget =
-        if (preferences(context).getString("review_target", "wars") == "quest")
-            ReviewTarget.SHOGI_QUEST else ReviewTarget.SHOGI_WARS
+    fun target(@Suppress("UNUSED_PARAMETER") context: Context): ReviewTarget =
+        ReviewTarget.SHOGI_QUEST
 
-    fun setTarget(context: Context, selected: ReviewTarget) {
-        preferences(context).edit()
-            .putString("review_target", selected.storageValue)
-            .remove("last_auto_sfen")
-            .remove("last_auto_status")
-            .apply()
+    internal fun migrateToQuest(context: Context) = migrateToQuest(preferences(context))
+
+    internal fun migrateToQuest(prefs: SharedPreferences) {
+        if (prefs.getString("review_target", null) == "quest") return
+        // Old Wars status/SFEN is not carried over; Quest frames, presets,
+        // and all unscoped settings (including manual SFEN) are untouched.
+        prefs.edit().putString("review_target", "quest")
+            .remove("last_auto_sfen").remove("last_auto_status").apply()
     }
 
-    // Keep the existing Wars preference keys unchanged for existing installs.
-    // Quest uses separate calibration and auto-alignment values.
-    private fun key(target: ReviewTarget, name: String): String =
-        if (target == ReviewTarget.SHOGI_QUEST) "quest_" + name else name
+    private fun key(name: String): String = "quest_" + name
 
     fun board(context: Context): BoardRect {
         val p = preferences(context)
-        val t = target(context)
-        val default = if (t == ReviewTarget.SHOGI_QUEST)
-            QuestReviewFrameDefaults.board
-        else
-            BoardRect(0.02f, 0.285f, 0.96f, 0.475f)
+        val default = QuestReviewFrameDefaults.board
         return BoardRect(
-            p.getFloat(key(t, "board_left"), default.left),
-            p.getFloat(key(t, "board_top"), default.top),
-            p.getFloat(key(t, "board_width"), default.width),
-            p.getFloat(key(t, "board_height"), default.height)
+            p.getFloat(key("board_left"), default.left),
+            p.getFloat(key("board_top"), default.top),
+            p.getFloat(key("board_width"), default.width),
+            p.getFloat(key("board_height"), default.height)
         )
     }
     fun useV8(context: Context): Boolean = preferences(context).getBoolean("recognition_v8", true)
 
     fun handFrame(context: Context, upper: Boolean): BoardRect {
         val p = preferences(context)
-        val t = target(context)
         val prefix = if (upper) "hand_upper_" else "hand_lower_"
         val board = board(context)
         val room = if (upper) board.top else 1f - board.top - board.height
@@ -102,28 +93,25 @@ object OverlaySettings {
         val relative = BoardRect(board.left, if (upper) (board.top-h).coerceAtLeast(0f) else (board.top+board.height).coerceAtMost(1f-h), board.width, h)
         // For an existing custom board without saved hand frames, keep the
         // relative fallback instead of putting a fixed tray over its board.
-        val default = if (t == ReviewTarget.SHOGI_QUEST)
-            QuestReviewFrameDefaults.initialHand(board, upper) ?: relative
-        else relative
-        return BoardRect(p.getFloat(key(t,prefix+"left"),default.left),p.getFloat(key(t,prefix+"top"),default.top),p.getFloat(key(t,prefix+"width"),default.width),p.getFloat(key(t,prefix+"height"),default.height))
+        val default = QuestReviewFrameDefaults.initialHand(board, upper) ?: relative
+        return BoardRect(p.getFloat(key(prefix+"left"),default.left),p.getFloat(key(prefix+"top"),default.top),p.getFloat(key(prefix+"width"),default.width),p.getFloat(key(prefix+"height"),default.height))
     }
     fun saveHandFrames(context: Context, upper: BoardRect, lower: BoardRect) {
-        val t=target(context); val edit=preferences(context).edit()
+        val edit=preferences(context).edit()
         for ((name,box) in listOf("hand_upper_" to upper,"hand_lower_" to lower)) {
-            edit.putFloat(key(t,name+"left"),box.left).putFloat(key(t,name+"top"),box.top)
-                .putFloat(key(t,name+"width"),box.width).putFloat(key(t,name+"height"),box.height)
+            edit.putFloat(key(name+"left"),box.left).putFloat(key(name+"top"),box.top)
+                .putFloat(key(name+"width"),box.width).putFloat(key(name+"height"),box.height)
         }
         edit.apply()
     }
     fun saveBoard(context: Context, board: BoardRect) {
-        val t = target(context)
         preferences(context).edit()
-            .putFloat(key(t, "board_left"), board.left)
-            .putFloat(key(t, "board_top"), board.top)
-            .putFloat(key(t, "board_width"), board.width)
-            .putFloat(key(t, "board_height"), board.height)
-            .putInt(key(t, "alignment_dx"), 0)
-            .putInt(key(t, "alignment_dy"), 0)
+            .putFloat(key("board_left"), board.left)
+            .putFloat(key("board_top"), board.top)
+            .putFloat(key("board_width"), board.width)
+            .putFloat(key("board_height"), board.height)
+            .putInt(key("alignment_dx"), 0)
+            .putInt(key("alignment_dy"), 0)
             .apply()
     }
     /**
@@ -133,24 +121,22 @@ object OverlaySettings {
     fun displayBoard(context: Context, screenWidth: Int, screenHeight: Int): RectF =
         board(context).pixels(screenWidth, screenHeight).apply {
             offset(
-                preferences(context).getInt(key(target(context), "alignment_dx"), 0).toFloat(),
-                preferences(context).getInt(key(target(context), "alignment_dy"), 0).toFloat()
+                preferences(context).getInt(key("alignment_dx"), 0).toFloat(),
+                preferences(context).getInt(key("alignment_dy"), 0).toFloat()
             )
         }
 
     fun saveAlignment(context: Context, dx: Int, dy: Int) {
-        val t = target(context)
         preferences(context).edit()
-            .putInt(key(t, "alignment_dx"), dx)
-            .putInt(key(t, "alignment_dy"), dy)
+            .putInt(key("alignment_dx"), dx)
+            .putInt(key("alignment_dy"), dy)
             .apply()
     }
 
-    private fun presetKey(target: ReviewTarget) = key(target, "frame_presets_v1")
+    private val presetKey = key("frame_presets_v1")
 
     internal fun framePresets(context: Context): List<FramePreset> {
-        val target = target(context)
-        return preferences(context).getStringSet(presetKey(target), emptySet()).orEmpty()
+        return preferences(context).getStringSet(presetKey, emptySet()).orEmpty()
             .mapNotNull(FramePreset::decode).sortedBy { it.name }
     }
 
@@ -159,23 +145,22 @@ object OverlaySettings {
 
     internal fun storeFramePresets(context: Context, presets: List<FramePreset>) {
         preferences(context).edit()
-            .putStringSet(presetKey(target(context)), presets.map { it.encode() }.toSet())
+            .putStringSet(presetKey, presets.map { it.encode() }.toSet())
             .apply()
     }
 
     internal fun applyFramePreset(context: Context, preset: FramePreset) {
-        val target = target(context)
         val edit = preferences(context).edit()
         for ((prefix, box) in listOf(
             "board_" to preset.board, "hand_upper_" to preset.upper, "hand_lower_" to preset.lower
         )) {
-            edit.putFloat(key(target, prefix + "left"), box.left)
-                .putFloat(key(target, prefix + "top"), box.top)
-                .putFloat(key(target, prefix + "width"), box.width)
-                .putFloat(key(target, prefix + "height"), box.height)
+            edit.putFloat(key(prefix + "left"), box.left)
+                .putFloat(key(prefix + "top"), box.top)
+                .putFloat(key(prefix + "width"), box.width)
+                .putFloat(key(prefix + "height"), box.height)
         }
-        edit.putInt(key(target, "alignment_dx"), 0)
-            .putInt(key(target, "alignment_dy"), 0)
+        edit.putInt(key("alignment_dx"), 0)
+            .putInt(key("alignment_dy"), 0)
             .remove("last_auto_sfen")
             .remove("last_auto_status")
             .apply()

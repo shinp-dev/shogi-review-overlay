@@ -29,3 +29,12 @@ NNUE評価関数は未搭載。MaterialLv1 は駒得中心の探索エンジン�
 ## 外部取得の禁止
 
 初回同梱専用のワークフローと移行スクリプトは同梱完了後に削除した。通常の CI は読み取り権限のみとし、同梱済み実行ファイルの検証・APK ビルド・テストを行う。エンジンが欠落または破損した場合は取得処理にフォールバックせずビルドを失敗させる。エンジン更新は明示的な変更として対応ソース・バイナリ・ハッシュを同時に管理する。
+
+## 任意の11miniレビュー
+
+通常は従来のMaterialLv1を使う。レビュー設定で明示的に選んだ場合のみ、
+Android 14以上で `libshogi_11mini.so` とMITライセンスのSFNN評価ファイルを読み込む。
+クイック300ms・定跡・11miniが使えない場合は従来の経路を維持。
+11mini ARM64の対応ソースとビルド手順は
+`third_party/11mini/11mini-android-arm64-corresponding-source.zip`、
+評価ファイルの使用条件は `app/src/main/assets/shogi_lab_11mini/TuyouraOu11mini-MIT.txt`。

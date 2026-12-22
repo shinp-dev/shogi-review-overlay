@@ -5,17 +5,25 @@ plugins {
     id("com.android.application")
 }
 
+val isPersonalReview = providers.gradleProperty("personalReview").isPresent
+val isSingleMoveTrial = providers.gradleProperty("singleMoveTrial").isPresent
+val isQuestPreview = providers.gradleProperty("questPreview").isPresent
 val reviewBookAssets = layout.buildDirectory.dir("generated/reviewBook/assets")
 
 android {
     namespace = "com.shinpstudio.shogireviewoverlay"
     compileSdk = 37
     defaultConfig {
-        applicationId = "com.shinpstudio.shogireviewoverlay"
+        applicationId = if (isPersonalReview) "com.shinpstudio.shogireviewoverlay.personal" else if (isSingleMoveTrial)
+            "com.shinpstudio.shogireviewoverlay.onemovetrial" else if (isQuestPreview)
+            "com.shinpstudio.shogireviewoverlay.queststabilitypreview" else "com.shinpstudio.shogireviewoverlay"
+        manifestPlaceholders["reviewInputEnabled"] = if (isPersonalReview || isSingleMoveTrial) "true" else "false"
+        manifestPlaceholders["reviewAppName"] = if (isPersonalReview) "\u5c06\u68cb\u30ec\u30d3\u30e5\u30fc" else
+            if (isSingleMoveTrial) "将棋レビュー 1手テスト" else if (isQuestPreview) "将棋クエスト レビュー（安定判定検証）" else "@string/app_name"
         minSdk = 29
         targetSdk = 35
-        versionCode = 29
-        versionName = "0.4.25"
+        versionCode = 44
+        versionName = "0.4.40"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -23,7 +31,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            keepDebugSymbols += "**/libshogi_engine.so"
+            keepDebugSymbols += listOf("**/libshogi_engine.so", "**/libshogi_11mini.so")
         }
     }
     compileOptions {
@@ -34,6 +42,7 @@ android {
 dependencies {
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
 
 // The ARM64 executable is a tracked, prebuilt artifact. No NDK, upstream
@@ -71,6 +80,8 @@ val prepareReviewBook = tasks.register<Exec>("prepareReviewBook") {
     val prepare = rootProject.file("tools/prepare_review_book.py")
     val converter = rootProject.file("tools/convert_review_book.py")
     inputs.files(prepare, converter)
+    providers.environmentVariable("SHOGI_LAB_BOOK_SQLITE").orNull?.let { inputs.file(it) }
+
     outputs.dir(reviewBookAssets)
     workingDir(rootProject.projectDir)
     val python = providers.environmentVariable("SHOGI_BOOK_PYTHON").orElse("python")

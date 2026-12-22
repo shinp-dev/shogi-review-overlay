@@ -18,7 +18,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-data class OverlayCandidate(val move: ShogiMove, val label: String, val score: Int)
+data class OverlayCandidate(val move: ShogiMove, val label: String, val score: Int, val observed: Boolean = false)
 
 class CandidateOverlayView(context: Context) : View(context) {
     private var candidates: List<OverlayCandidate> = emptyList()
@@ -161,8 +161,15 @@ class CandidateOverlayView(context: Context) : View(context) {
     )
     private val density = resources.displayMetrics.density
 
-    fun setCandidates(newCandidates: List<OverlayCandidate>) {
+    private var labPresentation: LabPresentation? = null
+    private var labDrawValid: (() -> Boolean)? = null
+    internal fun setCandidates(newCandidates: List<OverlayCandidate>,
+                               presentation: LabPresentation? = null,
+                               drawValid: (() -> Boolean)? = null) {
         candidates = newCandidates.take(3)
+        labPresentation = presentation
+        labDrawValid = drawValid
+        probeDirty = true
         invalidate()
     }
 
@@ -175,7 +182,7 @@ class CandidateOverlayView(context: Context) : View(context) {
         )
 
     private fun drawCandidate(canvas: Canvas, board: RectF, index: Int, entry: OverlayCandidate) {
-        val color = colors[index]
+        val color = if (entry.observed) 0xFFFF9F43.toInt() else colors[if (candidates.firstOrNull()?.observed == true) index - 1 else index]
         val to = point(board, entry.move.to)
         val cw = board.width() / 9f
         val ch = board.height() / 9f
@@ -193,7 +200,7 @@ class CandidateOverlayView(context: Context) : View(context) {
         canvas.drawRoundRect(rect, dp(3f), dp(3f), paint)
         paint.style = Paint.Style.FILL
 
-        if (OverlaySettings.showArrows(context)) {
+        if (entry.observed || OverlaySettings.showArrows(context)) {
             val from = entry.move.from?.let { point(board, it) }
             if (from != null) {
                 val dx = to.x - from.x
@@ -240,8 +247,8 @@ class CandidateOverlayView(context: Context) : View(context) {
         }
     }
 
-    private fun drawPanel(canvas: Canvas, board: RectF) {
-        if (!OverlaySettings.showPanel(context)) return
+    private fun drawPanel(canvas: Canvas, board: RectF): Boolean {
+        if (!OverlaySettings.showPanel(context)) return false
         val sp = OverlaySettings.fontSp(context)
         val lineHeight = dp(29f)
         val panelHeight = lineHeight * candidates.size + dp(10f)
@@ -255,7 +262,7 @@ class CandidateOverlayView(context: Context) : View(context) {
         val top = when {
             below + panelHeight <= height - dp(8f) -> below
             above >= dp(8f) -> above
-            else -> return
+            else -> return false
         }
 
         paint.style = Paint.Style.FILL
@@ -268,17 +275,21 @@ class CandidateOverlayView(context: Context) : View(context) {
             val rowY = top + dp(10f) + i * lineHeight + lineHeight * 0.6f
             paint.typeface = Typeface.create("sans-serif", Typeface.BOLD)
             paint.textSize = fontSize
-            paint.color = colors[i]
-            canvas.drawText((i + 1).toString(), left + dp(10f), rowY, paint)
+            val rowColor = if (item.observed) 0xFFFF9F43.toInt()
+                else colors[if (candidates.firstOrNull()?.observed == true) i - 1 else i]
+            paint.color = rowColor
+            canvas.drawText(if (item.observed) "●" else (i + 1).toString(), left + dp(10f), rowY, paint)
             paint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
             paint.color = Color.WHITE
             canvas.drawText(item.label, left + dp(31f), rowY, paint)
 
+            if (item.observed) return@forEachIndexed
             val value = formatEngineScore(item.score)
-            paint.color = colors[i]
+            paint.color = rowColor
             val valueWidth = paint.measureText(value)
             canvas.drawText(value, left + panelWidth - valueWidth - dp(12f), rowY, paint)
         }
+        return RectF(canvas.clipBounds).contains(left, top, left + panelWidth, top + panelHeight)
     }
 
     private fun drawBoardFrame(canvas: Canvas, board: RectF) {
@@ -315,7 +326,15 @@ class CandidateOverlayView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         probeDirty = true
-        drawOverlay(canvas)
+        if (!drawOverlay(canvas) || !isShown || windowVisibility != VISIBLE) return
+        val rendered = labPresentation ?: return
+        if (labDrawValid?.invoke() != true) return
+        val count = candidates.size
+        rendered.run.markDrawn(rendered.stage, count, android.os.SystemClock.elapsedRealtime())?.let {
+            android.util.Log.i("ShogiLabAB", "event=overlay_draw stage=${rendered.stage.name.lowercase()}" +
+                " source=${rendered.run.source.name.lowercase()} run_id=${rendered.run.generation}" +
+                " budget_ms=${rendered.run.budgetMs} accepted_to_draw_ms=$it count=$count")
+        }
     }
 
     // Draw into a transparent board-sized bitmap so the probe can account for
@@ -334,6 +353,7 @@ class CandidateOverlayView(context: Context) : View(context) {
                 probeBitmap = it
                 probeDirty = true
             }
+        if (labPresentation != null && labDrawValid?.invoke() != true) probeDirty = true
         if (probeDirty || area != probeBounds) {
             bitmap.eraseColor(Color.TRANSPARENT)
             val canvas = Canvas(bitmap)
@@ -362,12 +382,36 @@ class CandidateOverlayView(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
-    private fun drawOverlay(canvas: Canvas) {
-        if (!overlayVisible || width <= 0 || height <= 0) return
+    private fun drawOverlay(canvas: Canvas): Boolean {
+        if (!overlayVisible || width <= 0 || height <= 0) return false
         val board = OverlaySettings.displayBoard(context, width, height)
-        if (!capturingFrame && candidates.isNotEmpty()) {
-            candidates.forEachIndexed { i, entry -> drawCandidate(canvas, board, i, entry) }
-            drawPanel(canvas, board)
+        val canDraw = !capturingFrame && candidates.isNotEmpty() &&
+            (labPresentation == null || labDrawValid?.invoke() == true) &&
+            board.width() > 0 && board.height() > 0 && RectF.intersects(board, RectF(canvas.clipBounds))
+        var allActuallyDrawn = false
+        if (canDraw) {
+            val clip = RectF(canvas.clipBounds)
+            candidates.withIndex().reversed().forEach { (i, entry) -> drawCandidate(canvas, board, i, entry) }
+            val completePanel = drawPanel(canvas, board)
+            // Overlapping target highlights alone do not demonstrate three visibly distinct results.
+            val allTargets = candidates.map { it.move.to }.distinct().let { squares ->
+                squares.size == candidates.size && squares.all { idx ->
+                    val center = point(board, idx)
+                    clip.contains(center.x, center.y)
+                }
+            }
+            allActuallyDrawn = completePanel || allTargets
+            if (labPresentation?.stage == LabStage.PREVIEW) {
+                val y = (board.top + dp(4f)).coerceIn(0f, (height - dp(28f)).coerceAtLeast(0f))
+                val x = (board.left + dp(4f)).coerceIn(0f, (width - dp(54f)).coerceAtLeast(0f))
+                paint.style = Paint.Style.FILL
+                paint.color = 0xEE735011.toInt()
+                canvas.drawRoundRect(x, y, x + dp(46f), y + dp(23f), dp(5f), dp(5f), paint)
+                paint.color = Color.WHITE
+                paint.typeface = Typeface.DEFAULT_BOLD
+                paint.textSize = dp(12f)
+                canvas.drawText("暫定", x + dp(10f), y + dp(16f), paint)
+            }
         }
         // DNN uses the full pixels, including tray boundaries: hide all ink during capture.
         if (!capturingFrame || !OverlaySettings.useV8(context)) drawBoardFrame(canvas, board)
@@ -396,5 +440,6 @@ class CandidateOverlayView(context: Context) : View(context) {
             canvas.drawText("枠表示テスト：起動中", left + dp(8f),
                 top + dp(21f), paint)
         }
+        return allActuallyDrawn
     }
 }

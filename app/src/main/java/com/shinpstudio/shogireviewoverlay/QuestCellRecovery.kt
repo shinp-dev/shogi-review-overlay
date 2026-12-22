@@ -71,6 +71,36 @@ internal object QuestCellRecovery {
         }.singleOrNull()
     }
 
+    fun confirmPromotedLanceCrop(cellSize: Float, expected: Piece, read: (Int, Int) -> Piece?): Boolean {
+        if (expected.type != PieceType.LANCE || !expected.promoted) return false
+        val radius = kotlin.math.ceil(cellSize * .045f).toInt().coerceIn(1, 8)
+        val points = mutableSetOf<Pair<Int,Int>>()
+        var adjacent = false
+        for (dy in -radius..radius) for (dx in -radius..radius) {
+            val value = read(dx,dy) ?: continue
+            if (value != expected) return false
+            if ((dx-1 to dy) in points || (dx to dy-1) in points) adjacent = true
+            points += dx to dy
+        }
+        return adjacent
+    }
+
+    /** Only the observed promoted-knight -> promoted-lance confusion, on an
+     * otherwise invalid fixed-hand inventory. Never rewrite a valid position. */
+    fun uniquePromotedLance(position: ShogiPosition, corroborate: (Int) -> Piece?): Recovery? {
+        if (ReviewStateTracker.inventoryIsValid(position)) return null
+        val plan = plan(position) ?: return null
+        if (plan.missing != PieceType.LANCE) return null
+        return plan.squares.mapNotNull { square ->
+            val old = position.board[square] ?: return@mapNotNull null
+            if (!old.promoted || old.type != PieceType.KNIGHT) return@mapNotNull null
+            val expected = Piece(PieceType.LANCE, old.side, true)
+            if (corroborate(square) != expected) return@mapNotNull null
+            val corrected = position.copy(board = position.board.toMutableList().apply { this[square] = expected })
+            if (ReviewStateTracker.inventoryIsValid(corrected)) Recovery(square, corrected) else null
+        }.singleOrNull()
+    }
+
     /** Three local reads may outvote one shifted crop, but not two. */
     fun cropConsensus(readings: List<Piece?>): Piece? {
         if (readings.size != 3) return null

@@ -12,17 +12,14 @@ import kotlin.math.*
 /** v8 experimental models; screen-up is BLACK, matching the existing overlay. */
 internal class V8Recognition(
     context: Context,
-    target: ReviewTarget,
     private val questHands: QuestHandRecognizer,
 ) : AutoCloseable {
     private val env = OrtEnvironment.getEnvironment()
     private val models = mutableListOf<OrtSession>()
-    private val quest = target == ReviewTarget.SHOGI_QUEST
-    private val boardCropWidth = if (quest) 160 else null
-    private val modelDirectory = when (target) {
-        ReviewTarget.SHOGI_QUEST -> "shogi_v8/quest"
-        ReviewTarget.SHOGI_WARS -> "shogi_v8"
-    }
+    // Quest is the only supported capture target; preserve the Quest pipeline.
+    private val quest = true
+    private val boardCropWidth = 160
+    private val modelDirectory = "shogi_v8/quest"
     private fun model(name: String): OrtSession {
         val bytes = contextAssets.open("$modelDirectory/$name.onnx").use { it.readBytes() }
         return OrtSession.SessionOptions().use { options ->
@@ -310,6 +307,32 @@ internal class V8Recognition(
             "・持ち駒CNN・赤字再読込・${Squares.japanese(recovery.square)}再読込")
     }
 
+    private fun recoverQuestPromotedLance(
+        boardPixels: V8ImageInput.Rgb, board: List<Piece?>, crops: List<Crop>,
+        pieces: List<List<D>>, digits: List<List<D>>, turn: Side, start: Long,
+    ): BoardRecognition? {
+        if (pieces.flatten().any { it.fixedKind != it.k }) return null
+        val hands = mapOf(Side.WHITE to assign(pieces[0], digits[0]), Side.BLACK to assign(pieces[1], digits[1]))
+        val position = ShogiPosition(board, turn, hands, 1)
+        val recovery = QuestCellRecovery.uniquePromotedLance(position) { square ->
+            val old = board[square] ?: return@uniquePromotedLance null
+            val expected = Piece(PieceType.LANCE, old.side, true)
+            // Lower than the existing +N/+S guard only for this exact inventory
+            // error and only with two adjacent crop readings and no strong contradictory crop.
+            fun read(dx: Int, dy: Int): Piece? {
+                val match = questBoardTemplates.match(PieceTemplateModel.sample(
+                    boardPixels.pixels, boardPixels.width, boardPixels.height,
+                    dx.toFloat(), dy.toFloat(), boardPixels.width.toFloat(), boardPixels.height.toFloat(), square))
+                return match.code?.takeIf { !match.unknown && match.score >= .81 && match.margin >= .08 }
+                    ?.let(PieceTemplateModel::pieceForCode)
+            }
+            expected.takeIf { QuestCellRecovery.confirmPromotedLanceCrop(
+                min(boardPixels.width, boardPixels.height) / 9f, expected, ::read) }
+        } ?: return null
+        return candidate(recovery.position.board, crops, pieces, digits, turn, start,
+            " +L template recovery").takeIf { it.sfen != null }?.copy(gridOrCellRepair = true, confirmedKindRepair = true)
+    }
+
     private fun recoverQuestBoardFromFixedHands(
         frame: Bitmap, boardCrop: Crop, boardPixels: V8ImageInput.Rgb, board: List<Piece?>,
         crops: List<Crop>, pieces: List<List<D>>, digits: List<List<D>>, turn: Side, start: Long,
@@ -344,7 +367,8 @@ internal class V8Recognition(
             board, comparison, turn, corroborate = { comparison[it] }, reconcile = { hands }
         ) ?: return null
         return candidate(repair.position.board, crops, pieces, digits, turn, start,
-            "・盤面CNN・持ち駒固定枠・${Squares.japanese(repair.square)}再読").takeIf { it.sfen != null }
+            "・盤面CNN・持ち駒固定枠・${Squares.japanese(repair.square)}再読")
+            .takeIf { it.sfen != null }?.copy(gridOrCellRepair = true)
     }
 
     private fun handCandidate(board:List<Piece?>,crops:List<Crop>,pieces:List<List<D>>,
@@ -389,7 +413,7 @@ internal class V8Recognition(
             try {
                 val first = verify(aligned)
                 if (first.sfen != null && first.sfen == verify(second).sfen)
-                    first.copy(message = first.message + "?罫線補正") else original
+                    first.copy(message = first.message + "・罫線補正", gridOrCellRepair = true, confirmedKindRepair = false) else original
             } finally {
                 resetBoardCache()
             }
@@ -450,6 +474,13 @@ internal class V8Recognition(
                     val retry = handCandidate(initial,original,handInk,previous,turn,start,
                         "$tag・枚数再読込",maxHandCount=9, onFixedSlotConflict = { conflictingDigits += previous })
                     if (retry.sfen != null) return retry
+                }
+                val lanceRecovery = listOfNotNull(firstDigits, previous).distinct().mapNotNull { d ->
+                    runCatching { recoverQuestPromotedLance(boardPixels, initial, original, handInk, d, turn, start) }.getOrNull()
+                }.distinctBy { it.sfen }.singleOrNull()
+                if (lanceRecovery != null) {
+                    resetBoardCache()
+                    return lanceRecovery
                 }
                 if (conflictingDigits.isNotEmpty()) {
                     val recovered = conflictingDigits.mapNotNull { counts ->

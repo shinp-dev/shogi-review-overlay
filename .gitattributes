@@ -1,3 +1,7 @@
 
 app/src/main/jniLibs/arm64-v8a/libshogi_engine.so -text
 third_party/YaneuraOu/** -text
+
+app/src/main/jniLibs/arm64-v8a/libshogi_11mini.so -text
+app/src/main/assets/shogi_lab_11mini/*.bin -text
+third_party/11mini/*.zip -text

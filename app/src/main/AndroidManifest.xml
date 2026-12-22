@@ -8,10 +8,10 @@
     <application
         android:allowBackup="false"
         android:extractNativeLibs="true"
-        android:label="@string/app_name"
+        android:label="${reviewAppName}"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
-        android:icon="@drawable/review_launcher"
-        android:roundIcon="@drawable/review_launcher"
+        android:icon="@mipmap/shogi_review_piece_icon"
+        android:roundIcon="@mipmap/shogi_review_piece_icon"
         android:supportsRtl="true">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
@@ -30,6 +30,14 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User initiated, visible post-game shogi review overlay" />
+        </service>
+        <service android:name=".QuestReviewInputService" android:enabled="${reviewInputEnabled}"
+            android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:label="将棋レビュー：検討盤に1手">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/quest_review_input" />
         </service>
     </application>
 </manifest>
