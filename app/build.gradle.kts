@@ -22,8 +22,8 @@ android {
             if (isSingleMoveTrial) "将棋レビュー 1手テスト" else if (isQuestPreview) "将棋クエスト レビュー（安定判定検証）" else "@string/app_name"
         minSdk = 29
         targetSdk = 35
-        versionCode = 44
-        versionName = "0.4.40"
+        versionCode = 45
+        versionName = "0.4.41"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -1,4 +1,7 @@
-# 将棋クエスト レビュー 0.4.40
+# 将棋クエスト レビュー 0.4.41
+
+## 0.4.41 personal review build (2026-12-23)
+- Explicit post-game review input holds the automatic probe/analysis gate until independent settlement succeeds or terminates. Automatic observation and input reservation are serialized, and after completion the next automatic observation starts fresh. Unstable frames are retried; no extra move is queued. 177 JVM tests passed (46 suites, zero failures), including four new gate tests. APK signature matches 0.4.40. Physical device interaction is not yet verified.
 
 ## 0.4.40 personal review build (2026-12-23)
 - Build: `./gradlew :app:testDebugUnitTest :app:assembleDebug -PpersonalReview`. The APK uses the existing personal package `com.shinpstudio.shogireviewoverlay.personal`, versionCode 44. Normal unchecked analysis remains unchanged. This is intended only for explicitly selected post-game review.

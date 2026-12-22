@@ -65,15 +65,20 @@ class ReviewCaptureService : Service() {
         val settle = QuestInputSettlement(ticket.stamp)
         var deadline = 0L
     }
-    @Volatile private var pendingInput: InputAttempt? = null
+    private val inputAutoGate = QuestReviewTurnGate<InputAttempt>()
+    private val pendingInput: InputAttempt? get() = inputAutoGate.pending
 
     private fun refreshInputControls() {
         sendOverlay(Intent(this, OverlayService::class.java).apply { action = ACTION_SCAN_STATE })
     }
 
     private fun endInput(attempt: InputAttempt, confirmed: Boolean) {
-        if (pendingInput !== attempt) return
-        pendingInput = null
+        if (!inputAutoGate.release(attempt)) return
+        // Any queued automatic observation must be rebuilt from a fresh frame
+        // after the gesture and its independent verification have finished.
+        autoFollow.reset()
+        lastProbe = null
+        pendingPublication = null
         if (valid(null, attempt.revision)) {
             if (confirmed) {
                 invalidateCaptureLab()
@@ -176,8 +181,8 @@ class ReviewCaptureService : Service() {
         main.post {
             // A different projection, manual scan, calibration, or an already
             // queued probe must own the next attempt instead of this callback.
-            if (!autoReview || !valid(null, revision) || busy.get() || pendingCapture != null ||
-                OverlayService.isCalibrating() || !captureReady()) return@post
+            if (!autoReview || !valid(null, revision) || busy.get() || pendingInput != null ||
+                pendingCapture != null || OverlayService.isCalibrating() || !captureReady()) return@post
             if (!autoFollow.takeDeferredProbe(SystemClock.elapsedRealtime())) return@post
             val probe = CaptureRequest(probe = true)
             pendingCapture = probe
@@ -203,7 +208,7 @@ class ReviewCaptureService : Service() {
                 pendingPublication = null
             }
             wasCalibrating = calibrating
-            if (pendingCapture == null && !calibrating && captureReady()) {
+            if (pendingInput == null && pendingCapture == null && !calibrating && captureReady()) {
                 val request = CaptureRequest(probe = true)
                 pendingCapture = request
                 attachCapture(request)
@@ -433,7 +438,7 @@ class ReviewCaptureService : Service() {
     // Main thread only: coalesce updates and request an immediate fresh probe.
     private fun queuePublication(ticket: QuestAutoReview.Follow.Ticket, revision: Long, publish: () -> Unit) {
         main.post {
-            if (!valid(ticket, revision)) return@post
+            if (pendingInput != null || !valid(ticket, revision)) return@post
             pendingPublication = ticket to publish
             if (pendingCapture == null && !OverlayService.isCalibrating() && captureReady()) {
                 val request = CaptureRequest(probe = true)
@@ -444,6 +449,14 @@ class ReviewCaptureService : Service() {
     }
 
     private fun observeProbe(frame: QuestAutoReview.Frame?, frameToken: Long) {
+        // Reservation is made on the scan worker. Serialize it with this
+        // main-thread observation so it cannot invalidate a reserved input.
+        inputAutoGate.automatic {
+            observeAutomaticProbe(frame, frameToken)
+        }
+    }
+
+    private fun observeAutomaticProbe(frame: QuestAutoReview.Frame?, frameToken: Long) {
         val now = SystemClock.elapsedRealtime()
         if (autoFollow.observe(frame, now, frameToken)) {
             invalidateCaptureLab()
@@ -574,7 +587,7 @@ class ReviewCaptureService : Service() {
     }
 
     private fun beginCapture(ticket: QuestAutoReview.Follow.Ticket? = null, motionOnly: Boolean = false, oneMove: Boolean = false) {
-        if (stopped || projection == null || OverlayService.isCalibrating()) {
+        if (stopped || projection == null || OverlayService.isCalibrating() || pendingInput != null) {
             finishScan()
             return
         }
@@ -863,7 +876,7 @@ class ReviewCaptureService : Service() {
                         // The worker's finishScan must not reopen the button early.
                         val attempt = InputAttempt(reviewInput, QuestReviewInputPlan.outcomes(position, move),
                             geometry, handFrames, revision) { current() && OverlayService.reviewArmed }
-                        pendingInput = attempt
+                        if (!inputAutoGate.reserve(attempt) { attempt.isCurrent() }) return@publishChecked
                         main.post {
                             if (pendingInput !== attempt || !attempt.isCurrent()) {
                                 endInput(attempt, false); return@post
@@ -924,7 +937,7 @@ class ReviewCaptureService : Service() {
 
     override fun onDestroy() {
         stopped = true
-        pendingInput = null
+        inputAutoGate.clear()
         invalidateCaptureLab()
         if (running === this) running = null
         pendingCapture?.let(::endCapture)
