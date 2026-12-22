@@ -17,7 +17,7 @@ internal class ReviewWorker(private val context: Context, private val main: Hand
     val terminated get() = executor.isTerminated
 
     // On acceptance this takes ownership of every bitmap until compute returns.
-    fun <T> submit(vararg images: Bitmap, compute: ReviewWorker.() -> T, done: (Result<T>) -> Unit) {
+    fun <T> submit(vararg images: Bitmap, compute: () -> T, done: (Result<T>) -> Unit) {
         check(!inFlight)
         executor.execute {
             val result = try { Result.success(compute()) }

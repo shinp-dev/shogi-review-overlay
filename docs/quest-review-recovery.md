@@ -1,0 +1,73 @@
+# 検討盤の1手入力と解析ボタンの復帰
+
+対象は [release/0.4.41 の 3e56162](https://github.com/shinp-dev/shogi-review-overlay/commit/3e56162a359723fb4c5b0089bc4b48664ab4f08b) と、その上に作った修正ブランチ。対象端末は Pixel 8a、将棋クエストのアプリ単体共有。対局後の検討画面でのみ「検討中」をオンにする。ウィンドウの検査で確認するのはアプリ、フォーカス、表示領域。同じアプリ内の対局画面と検討画面を自動で識別する仕組みはない。
+
+## 0.4.41 で確認できたこと
+
+**不安定な画像が1枚返るだけなら再確認は続く。スクリーンショットの応答が途切れると、その時点で再確認の連鎖が止まる。** 着手側には別の解除タイマーもあり、これだけで無期限停止とは結論できない。実機でどこに止まったかは未確定。
+
+以下の行番号はすべて修正前のもの。
+
+| 段階 | コードと条件 | 結果 |
+|---|---|---|
+| 押下 | [OverlayService 386–405、500–517](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/OverlayService.kt#L386-L517)、[requestScan 39–49](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewCaptureService.kt#L39-L49) | 調整中または busy、pendingInput があれば解析不可。先手・後手で同じフラグを使う。チェックなしは解析のみ。 |
+| 画像取得 | [grabFrame 487–586、attachCapture 619–654](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewCaptureService.kt#L487-L654) | アプリ共有では取り付け直後に latestFrame を読む。前の画像が保持され、新しい描画の通知がまだ来ていない順序で押すと、押下前の画像で進む。画像なしは950msで終了。 |
+| 認識・探索 | [scan 656–744、779–871](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewCaptureService.kt#L656-L871) | 直接認識、手番、合法手、探索結果を検査。プレビュー、代替エンジンへのフォールバック、未確定の駒や持ち駒は入力しない。例外も通常はワーカーの finally で解除する。 |
+| 解除に期限がない区間 | [565–586](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewCaptureService.kt#L565-L586)、[372–382](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewCaptureService.kt#L372-L382) | 画像コピー後に取得タイマーを解除し、ワーカーの終了を待つ。ここで処理を止めると、着手側のタイマーはまだ無く、共有世代が変わっても pendingCapture は既に空。busy はワーカーが戻るまで残る。これは停止を作れる条件で、実機での発生の証明ではない。 |
+| 入力予約 | [874–898](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewCaptureService.kt#L874-L898)、[tryMove 98–147](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/QuestReviewInputService.kt#L98-L147) | ワーカーが pendingInput を予約し、メインで解除タイマーを設定。直前のウィンドウ画像、時間、合法手を照合し、移動元と移動先を一つのジェスチャーで送る。失敗は確認終了。応答が来ない場合は外側のタイマー待ち。 |
+| 再確認 | [settleInput 105–158](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewCaptureService.kt#L105-L158)、[snapshot 77–96](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/QuestReviewInputService.kt#L77-L96) | null、エフェクト、同一トークンは360ms後に再試行。返答自体がない、または検証ワーカーが戻らない場合は次の予約に届かない。照合前後の別経路のRGB完全一致で1画素の差も拒否する。期限は確認開始時だけ検査し、遅着した成功を受け入れる余地もあった。 |
+| 復帰 | [endInput 75–92、finishScan 175–191](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewCaptureService.kt#L75-L191)、[OverlayService 115–127](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/OverlayService.kt#L115-L127) | busy と pendingInput は別々に解除。世代変更で古い通知が捨てられるが、共有状態やステータスの更新でも再描画する。通知落ち単独による永続停止は確認できていない。 |
+
+通常手の確認はジェスチャー完了から4.5秒、成りなどは12秒。別途、入力準備を開始した時点から6.5秒／14秒の解除がある。メインループが動いていれば、画像の無応答や色差だけでこの解除は消えない。これらの秒数には解析開始から入力準備までの時間が含まれない。[自動観測は初期化時にオフ](https://github.com/shinp-dev/shogi-review-overlay/blob/3e56162/app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewCaptureService.kt#L323-L334)で、オンへの代入もない。
+
+### 切り分け用の再現条件
+
+1. 最初の観測で着手エフェクトを返し、2回目の取得要求を無応答にする。旧処理では3回目を予約する箇所を通らない。修正後は2回目を850msで破棄し、360ms後に3回目を要求する。2回目の遅着は無効。
+2. 安定した2枚の画像を用意し、もう一方の取得経路だけ盤・持ち駒の範囲内のRGBを変える。旧処理は期待局面の認識に入る前に拒否する。修正後は両画像が同一の合法な着手結果を示す場合だけ確認成功とする。入力直前の一致条件は維持する。
+3. 画像取得後に認識または探索完了を保留し、共有対象の表示状態を変更する。旧処理はワーカーが戻るまで busy を保持し得る。新処理ではその要求を終了し、遅着した結果からの入力と新しい要求の解除を禁止する。
+4. 旧処理でウィンドウ画像が保持された状態から、次の描画通知より先に解析を押す。新処理では同じ VirtualDisplay に新しい ImageReader の Surface を接続し、古い reader の通知を無視する。新しい画像が無ければ解析を行わない。
+
+## 修正後の担当範囲
+
+| 担当 | 責務 |
+|---|---|
+| [QuestReviewTurn.java](../app/src/main/java/com/shinpstudio/shogireviewoverlay/QuestReviewTurn.java) | 押下ごとに一つ。フレーム受理、入力権、観測番号、期限、終了をメインスレッドで管理。終了の通知は一度だけ。 |
+| [ReviewCaptureService.kt](../app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewCaptureService.kt) と [AppWindowCapture.kt](../app/src/main/java/com/shinpstudio/shogireviewoverlay/AppWindowCapture.kt) | 画面共有、世代、画像の受け渡し。active を変更できるのは開始と終了のみ。終了時のボタン更新を解析結果の配送から独立させる。 |
+| [ReviewWorker.kt](../app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewWorker.kt) | モデルとエンジンを直列実行し、画像を解放する。処理中に期限を迎えた場合は次の押下を別のワーカーに渡す。2本とも戻らない場合は追加生成を止めて共有の再開を案内する。 |
+| [ReviewAnalysis.kt](../app/src/main/java/com/shinpstudio/shogireviewoverlay/ReviewAnalysis.kt) | 新規認識、手番・合法手の判定と探索。入力できる結果だけを返す。チェックなしでは候補表示まで。実測経路でも駒を動かさない。 |
+| [QuestReviewInputService.kt](../app/src/main/java/com/shinpstudio/shogireviewoverlay/QuestReviewInputService.kt) | 対象ウィンドウの確認、直前の画面一致、1回限りのジェスチャー。持ち駒は自分の駒台で一意に確定できる場合だけ。成り選択に触れない。 |
+| [QuestInputVerifier.kt](../app/src/main/java/com/shinpstudio/shogireviewoverlay/QuestInputVerifier.kt) と [QuestInputSettlement.kt](../app/src/main/java/com/shinpstudio/shogireviewoverlay/QuestInputSettlement.kt) | 異なる時刻の2画像と、81マスおよび双方の持ち駒を照合。成りと不成の両方が合法でも、異なる選択結果を両経路で観測したら拒否する。確認処理が受け取る Sample に着手用のメソッドはない。 |
+| [OverlayService.kt](../app/src/main/java/com/shinpstudio/shogireviewoverlay/OverlayService.kt) | active と枠調整状態を読み、両方のボタンを同時に更新する。押下を予約しない。 |
+
+### 期限と失敗時の動き
+
+新しい画像の取得は950ms。押下から解析終了までの上限は1手入力ありで10秒、通常解析・実測は40秒。入力前の元画像は従来どおり8秒以内、再撮影から入力まで420ms以内。入力準備とジェスチャー完了待ちは合計2秒。着手確認の上限は完了通知から4.5秒／12秒。1枚の応答待ちは850ms、次回取得まで360ms、安定の判定には300ms以上の間隔を要求する。端末のメインスレッド自体が停止した間は Android のタイマーもUIも実行できない。復帰後はコールバック処理でも期限を再確認する。
+
+失敗時は成功扱いにせず、結果が不明な着手を再送しない。押し直すと認識キャッシュを消して最新画像を読む。自動観測は元の版で無効だったため手動サービスから未使用の分岐と専用ゲートを除外した。最終手マーカーの読み取りと判明している手番矛盾の拒否は残した。
+
+## 検証と実機での観測
+
+[状態遷移テスト](../app/src/test/java/com/shinpstudio/shogireviewoverlay/QuestReviewTurnTest.java) は仮想時計で22件を実行し全件通過。Java 21のコンパイラをJava 17のソース・ターゲット設定で使用。ローカルではテストメソッドを検出するための注釈と簡易ランナーを使い、製品の状態管理クラスとテスト本体を直接実行した。連続200回、固定シードの2,000試行、無応答、遅着、失敗、世代取消相当のイベント、例外、期限切れを含む。画面の実タップやネイティブエンジンの実行は含まない。
+
+[盤・持ち駒の照合テスト](../app/src/test/java/com/shinpstudio/shogireviewoverlay/QuestInputSettlementTest.kt) は追加済み。Kotlinを含む全体テスト、APKビルド、Pixel 8aでの動作は未確認。手元ではGradle 9.4.1の取得に失敗し、[元のCI](https://github.com/shinp-dev/shogi-review-overlay/actions/runs/51108434025) と [修正ブランチの初回CI](https://github.com/shinp-dev/shogi-review-overlay/actions/runs/51115165622) は、どちらも両OSで実行ステップが0件だった。
+
+個人版のビルドとログ確認に使うコマンド
+
+```sh
+./gradlew :app:testDebugUnitTest :app:assembleDebug -PpersonalReview
+adb logcat -v threadtime -s ShogiReviewOneMove ShogiPerf ShogiLabAB
+```
+
+対局後の検討画面で、チェックなし、通常手、ユーザーが成り・不成を選ぶ手、持ち駒打ちを順に確認する。次に、両ボタンを交互に押し、操作できない間の押下が後から実行されないことを確認する。確認中のチェック解除、他アプリへの切り替え、共有停止も試す。アプリ単体共有時に静止局面でも新しいフレームが来ること、座標と表示がずれないことは特に実機確認が必要。
+
+| 同じ turn 番号で最後に見えるログ | 確認する箇所 |
+|---|---|
+| start のみ | 共有先の可視性、フレーム取得、メインスレッド。FRAME_TIMEOUT まで進むか。 |
+| fresh_frame_received | 認識または探索。ShogiPerf と ShogiLabAB の所要時間、SCAN_TIMEOUT の有無。 |
+| gesture_completed | 入力結果の通知。成功時だけ次の snapshot に進む。 |
+| snapshot があり同番号の reply がない | 画像取得が無応答、または応答が遅着。次の番号か UNCONFIRMED に進むか。 |
+| stable が false のまま | 取得失敗、着手前の絵、同一時刻、エフェクト継続。 |
+| sourcesEqual が false | 両方の認識が同じ着手結果かを sameOutcome で確認する。 |
+| end があり次の start がないのにボタンが灰色 | 進行状態の終了後。枠調整の有無、操作パネルの再構築、メインスレッドを調べる。 |
+
+参考資料は Android の [アプリ単体共有](https://developer.android.com/media/grow/media-projection)、[VirtualDisplay.setSurface](https://developer.android.com/reference/android/hardware/display/VirtualDisplay#setSurface(android.view.Surface))、[AccessibilityService.takeScreenshotOfWindow](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshotOfWindow(int,java.util.concurrent.Executor,android.accessibilityservice.AccessibilityService.TakeScreenshotCallback))。将棋クエスト内の着手エフェクトは共有対象の一部になり得る。自アプリの矢印混入を示す実機証拠はない。

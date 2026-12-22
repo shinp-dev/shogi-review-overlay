@@ -29,9 +29,11 @@ internal class QuestInputVerifier(
                 sample.cancel()
                 return@receive
             }
-            val stamp = try { bitmap?.let { QuestReviewInputService.fingerprint(it, regions) } }
+            val stamp = try { bitmap?.let { QuestCaptureFingerprint.bitmap(it, regions) } }
                 catch (_: Exception) { null }
-            if (!sample.sampled(stamp, token) || bitmap == null || stamp == null) {
+            val stable = sample.sampled(stamp, token)
+            Log.d(tag, "turn=$generation reply=${sample.id} valid=${stamp != null} stable=$stable")
+            if (!stable || bitmap == null || stamp == null) {
                 bitmap?.recycle()
                 return@receive
             }
@@ -49,10 +51,11 @@ internal class QuestInputVerifier(
         }
         try {
             worker.submit(window, copy, compute = {
-                val key = QuestReviewInputService.fingerprint(copy, regions)
+                val key = QuestCaptureFingerprint.bitmap(copy, regions)
                 val matches = key != null && QuestInputSettlement.matches(
                     expected, read(window), key == stamp
                 ) { read(copy) }
+                Log.d(tag, "turn=$generation sourcesEqual=${key == stamp} sameOutcome=$matches")
                 if (matches) key else null
             }) { result ->
                 if (!current()) { sample.cancel(); return@submit }
@@ -86,7 +89,7 @@ internal class QuestInputVerifier(
         if (latest === frame) return true
         return try {
             val copy = imageBitmap(latest)
-            try { QuestReviewInputService.fingerprint(copy, regions) == stamp }
+            try { QuestCaptureFingerprint.bitmap(copy, regions) == stamp }
             finally { copy.recycle() }
         } catch (_: Exception) { false }
     }

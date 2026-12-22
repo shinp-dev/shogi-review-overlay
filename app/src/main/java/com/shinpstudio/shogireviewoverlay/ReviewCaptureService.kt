@@ -29,7 +29,6 @@ class ReviewCaptureService : Service() {
         private const val CHANNEL = "shogi_capture"
         private const val NOTIFICATION_ID = 311
         private const val OVERLAY_REDRAW_MS = 100L
-        private const val FRAME_TIMEOUT_MS = 950L
         private const val TAG = "ShogiReviewOneMove"
         @Volatile private var running: ReviewCaptureService? = null
         internal fun isScanBusy() = running?.active != null
@@ -76,17 +75,17 @@ class ReviewCaptureService : Service() {
     private val workers = ReviewWorkers(this, main)
 
     // Only the main looper writes active. It remains set across analysis -> input -> verification.
-    private var active: CaptureRequest? = null
+    @Volatile private var active: CaptureRequest? = null
     private inner class CaptureRequest(
         val turn: Side, val motionOnly: Boolean, val oneMove: Boolean, val owner: ReviewWorker,
     ) {
         val revision = captureRevision
         val armGeneration = OverlayService.reviewArmGeneration.get()
         val generation = OverlayService.labGenerations.next()
-        val cycle = QuestReviewTurn(timer, oneMove) { result -> finishTurn(this, result) }
-        var waitingFrame = false
+        val cycle: QuestReviewTurn = QuestReviewTurn(timer, oneMove) { result -> finishTurn(this, result) }
+        var overlayHidden = false
+        var inputError: String? = null
         val start = Runnable { attachCapture(this) }
-        val timeout = Runnable { grabFrame(this, timedOut = true) }
         fun current() = valid(revision) && OverlayService.labGenerations.isCurrent(generation) &&
             !OverlayService.isCalibrating() && (!oneMove || (OverlayService.reviewArmed &&
             OverlayService.reviewArmGeneration.get() == armGeneration))
@@ -110,13 +109,13 @@ class ReviewCaptureService : Service() {
             }
             val shared = appWindow
             if (shared != null && shared.availability != AppWindowCapture.Availability.READY) {
+                request.cycle.cancel()
                 saveStatus(appCaptureStatus(shared.availability))
-                request.cycle.analysisFinished()
                 return@post
             }
             if (shared != null) attachCapture(request)
             else {
-                request.waitingFrame = true
+                request.overlayHidden = true
                 sendOverlay(Intent(this, OverlayService::class.java).apply {
                     action = OverlayService.ACTION_PREPARE_CAPTURE
                 })
@@ -140,7 +139,9 @@ class ReviewCaptureService : Service() {
             when (result) {
                 QuestReviewTurn.End.CONFIRMED -> saveStatus("着手完了・盤面確認済")
                 QuestReviewTurn.End.UNCONFIRMED -> saveStatus("着手後の盤面を確認できません。盤面を確認して押し直してください")
-                QuestReviewTurn.End.INPUT_FAILED -> saveStatus("入力結果を確認できません。検討盤を確認してください")
+                QuestReviewTurn.End.INPUT_FAILED -> saveStatus(request.inputError
+                    ?: "入力結果を確認できません。検討盤を確認してください")
+                QuestReviewTurn.End.FRAME_TIMEOUT -> saveStatus("新しい画面を取得できません。解析を押し直してください")
                 QuestReviewTurn.End.SCAN_TIMEOUT -> saveStatus("解析が時間切れです。解析を押し直してください")
                 else -> Unit
             }
@@ -164,7 +165,10 @@ class ReviewCaptureService : Service() {
         if (!cycle.beginInput(ticket.stamp, move.promote || expected.size > 1, verifier::observe)) return
         try {
             ticket.owner.tryMove(ticket, position, move, handCrops, current,
-                cycle::claimGesture, ::reportInput) { dispatched ->
+                cycle::claimGesture, { reason ->
+                    request.inputError = "1手入力に失敗：$reason"
+                    Log.i(TAG, "turn=${request.generation} skip=$reason")
+                }) { dispatched ->
                 Log.d(TAG, "turn=${request.generation} gesture_completed=$dispatched")
                 cycle.inputCompleted(dispatched)
             }
@@ -248,7 +252,7 @@ class ReviewCaptureService : Service() {
             virtualDisplay = display
             if (ReviewProjection.appWindowOnly) {
                 appWindow = AppWindowCapture(display, main, density, ::displaySize, ::onAppAvailabilityChanged) {
-                    active?.takeIf { it.waitingFrame }?.let { grabFrame(it) }
+                    active?.let { grabFrame(it) }
                 }
                 saveStatus(appCaptureStatus(AppWindowCapture.Availability.WAITING))
             } else {
@@ -347,8 +351,7 @@ class ReviewCaptureService : Service() {
         if (!request.current()) { request.cycle.cancel(); return }
         try {
             // Ignore old-reader callbacks queued between the press and this attachment.
-            request.waitingFrame = true
-            main.postDelayed(request.timeout, FRAME_TIMEOUT_MS)
+            if (!request.cycle.beginFrame()) return
             val shared = appWindow
             if (shared != null) {
                 shared.requestFreshFrame()
@@ -358,33 +361,28 @@ class ReviewCaptureService : Service() {
                 checkNotNull(virtualDisplay).surface = reader.surface
             }
         } catch (error: Exception) {
-            request.cycle.analysisFinished()
+            request.cycle.cancel()
             saveStatus("画面取得開始に失敗: " + error.message)
         }
     }
 
     private fun endCapture(request: CaptureRequest) {
         main.removeCallbacks(request.start)
-        if (!request.waitingFrame) return
-        request.waitingFrame = false
-        main.removeCallbacks(request.timeout)
-        if (appWindow != null || !::reader.isInitialized) return
+        if (!request.overlayHidden) return
+        request.overlayHidden = false
         runCatching { reader.setOnImageAvailableListener(null, null) }
         runCatching { virtualDisplay?.surface = null }
         finishOverlayCapture()
     }
 
-    private fun grabFrame(request: CaptureRequest, timedOut: Boolean = false) {
-        if (active !== request || !request.waitingFrame) return
+    private fun grabFrame(request: CaptureRequest) {
+        if (active !== request || !request.cycle.awaitingFrame()) return
         if (!request.current()) { request.cycle.cancel(); return }
         val shared = appWindow
-        val image = if (shared != null) shared.latestFrame
-            else try { reader.acquireLatestImage() } catch (_: Exception) { null }
-        if (image == null) {
-            if (timedOut) {
-                request.cycle.analysisFinished()
-                saveStatus("新しい画面を取得できません。解析を押し直してください")
-            }
+        val image = (if (shared != null) shared.latestFrame
+            else try { reader.acquireLatestImage() } catch (_: Exception) { null }) ?: return
+        if (!request.cycle.acceptFrame()) {
+            if (shared == null) image.close()
             return
         }
         var owned: Bitmap? = null
@@ -407,7 +405,7 @@ class ReviewCaptureService : Service() {
                 request.motionOnly, request.oneMove, geometry, hands, skipReason, lastSquare)
             Log.d(TAG, "turn=${request.generation} fresh_frame_received")
             request.owner.submit(bitmap, compute = {
-                analysis.analyze(bitmap, query, request::current,
+                request.owner.analysis.analyze(bitmap, query, request::current,
                     publish = { intent, presentation ->
                         if (presentation == null) OverlayService.deliver(intent, overlayEpoch, request::current)
                         else OverlayService.deliverLab(intent, overlayEpoch, presentation, request::current)
@@ -417,20 +415,20 @@ class ReviewCaptureService : Service() {
             }) { result ->
                 if (active !== request) return@submit
                 if (!request.current()) { request.cycle.cancel(); return@submit }
-                try {
-                    val suggestion = result.getOrThrow()
-                    if (suggestion != null && input != null && hands != null)
-                        beginInput(request, input, geometry, hands, suggestion)
-                } catch (error: Exception) {
-                    Log.e(TAG, "Review scan failed", error)
-                    saveStatus("局面解析に失敗: " + error.javaClass.simpleName, request.revision)
-                } finally {
-                    request.cycle.analysisFinished()
+                request.cycle.analysisReady {
+                    try {
+                        val suggestion = result.getOrThrow()
+                        if (suggestion != null && input != null && hands != null)
+                            beginInput(request, input, geometry, hands, suggestion)
+                    } catch (error: Exception) {
+                        Log.e(TAG, "Review scan failed", error)
+                        saveStatus("局面解析に失敗: " + error.javaClass.simpleName, request.revision)
+                    }
                 }
             }
             owned = null
         } catch (error: Exception) {
-            request.cycle.analysisFinished()
+            request.cycle.cancel()
             saveStatus("画面の読み取りに失敗: " + error.message)
         } finally {
             owned?.recycle()

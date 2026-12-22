@@ -37,9 +37,18 @@ public class QuestReviewTurnTest {
     private final List<QuestReviewTurn.Sample> snapshots = new ArrayList<>();
     private QuestReviewTurn turn = new QuestReviewTurn(clock, true, ends::add);
 
+    private void frame() {
+        check(!turn.acceptFrame()); // a retained image before attachment
+        check(turn.beginFrame());
+        check(!turn.beginFrame());
+        check(turn.acceptFrame());
+        check(!turn.acceptFrame()); // a queued duplicate during analysis
+    }
+
     private void moved(boolean promotion) {
-        check(turn.beginInput("before", promotion, snapshots::add));
-        turn.analysisFinished();
+        frame();
+        turn.analysisReady(() -> check(turn.beginInput("before", promotion, snapshots::add)));
+        turn.analysisReady(() -> { throw new AssertionError("duplicate handoff"); });
         check(turn.claimGesture());
         check(!turn.claimGesture());
         turn.inputCompleted(true);
@@ -59,7 +68,7 @@ public class QuestReviewTurnTest {
         check(clock.queue.isEmpty());
         check(!turn.claimGesture());
         turn.cancel();
-        turn.analysisFinished();
+        turn.analysisReady(() -> {});
         turn.inputCompleted(true);
         clock.advance(60_000);
         check(ends.size() == 1 && clock.queue.isEmpty());
@@ -164,6 +173,7 @@ public class QuestReviewTurnTest {
     }
 
     @Test public void preflightSilenceCannotDispatchLater() {
+        frame();
         check(turn.beginInput("before", false, snapshots::add));
         clock.advance(2000);
         check(snapshots.isEmpty());
@@ -171,6 +181,7 @@ public class QuestReviewTurnTest {
     }
 
     @Test public void lostGestureCompletionIsNeverReplayed() {
+        frame();
         check(turn.beginInput("before", false, snapshots::add));
         check(turn.claimGesture());
         clock.advance(2000);
@@ -180,6 +191,7 @@ public class QuestReviewTurnTest {
     }
 
     @Test public void failedGestureDoesNotStartVerification() {
+        frame();
         check(turn.beginInput("before", false, snapshots::add));
         check(turn.claimGesture());
         turn.inputCompleted(false);
@@ -191,19 +203,25 @@ public class QuestReviewTurnTest {
         turn.cancel();
         ends.clear();
         turn = new QuestReviewTurn(clock, false, ends::add);
+        frame();
         check(!turn.beginInput("before", false, snapshots::add));
-        turn.analysisFinished();
+        turn.analysisReady(() -> {});
         ended(ANALYZED);
     }
 
     @Test public void engineExceptionBeforeInputReleasesOnWorkerFinally() {
-        try { throw new IllegalStateException("engine"); }
-        catch (IllegalStateException expected) { check(ends.isEmpty()); }
-        finally { turn.analysisFinished(); }
+        frame();
+        try {
+            turn.analysisReady(() -> { throw new IllegalStateException("engine"); });
+            throw new AssertionError();
+        } catch (IllegalStateException expected) {
+            check("engine".equals(expected.getMessage()));
+        }
         ended(ANALYZED);
     }
 
     @Test public void scanTimeoutIgnoresLateEngineResult() {
+        frame();
         clock.advance(10_000);
         check(!turn.beginInput("before", false, snapshots::add));
         ended(SCAN_TIMEOUT);
@@ -223,7 +241,7 @@ public class QuestReviewTurnTest {
         clock.advance(360);
         check(!old.sampled("after", 1));
         old.verified(true);
-        stale.analysisFinished();
+        stale.analysisReady(() -> { throw new AssertionError(); });
         check(ends.isEmpty() && snapshots.get(0).awaiting());
         check(!snapshots.get(0).sampled("after", 2));
         check(take("after", 3));
@@ -232,8 +250,73 @@ public class QuestReviewTurnTest {
     }
 
     @Test public void cancelDuringAnalysisRejectsALateReservation() {
+        frame();
         turn.cancel();
         check(!turn.beginInput("before", false, snapshots::add));
         ended(CANCELLED);
+    }
+
+    @Test public void missingNewFrameTimesOutAndCannotUseRetainedImage() {
+        check(!turn.acceptFrame());
+        check(turn.beginFrame());
+        clock.advance(950);
+        check(!turn.acceptFrame());
+        turn.analysisReady(() -> { throw new AssertionError(); });
+        ended(FRAME_TIMEOUT);
+    }
+
+    @Test public void rapidSuccessiveRequestsEachNeedTheirOwnFrameAndPermit() {
+        for (int press = 0; press < 200; press++) {
+            if (press > 0) turn = new QuestReviewTurn(clock, true, ends::add);
+            moved(false);
+            check(!take("after", 1));
+            check(take("after", 2));
+            snapshots.get(1).verified(true);
+            check(ends.equals(List.of(CONFIRMED)));
+            check(!turn.claimGesture() && clock.queue.isEmpty());
+            snapshots.clear();
+            ends.clear();
+        }
+    }
+
+    @Test public void uncheckedWorkerAlsoHasABound() {
+        turn.cancel();
+        ends.clear();
+        turn = new QuestReviewTurn(clock, false, ends::add);
+        frame();
+        clock.advance(40_000);
+        ended(SCAN_TIMEOUT);
+    }
+
+    @Test public void callbacksOutOfOrderCannotQueueASecondGesture() {
+        var random = new java.util.Random(0x441);
+        for (int round = 0; round < 2000; round++) {
+            if (round > 0) turn = new QuestReviewTurn(clock, true, ends::add);
+            moved(random.nextBoolean());
+            for (int event = 0; event < 40 && ends.isEmpty(); event++) {
+                clock.advance(random.nextInt(650));
+                check(!turn.claimGesture());
+                check(!turn.beginInput("before", false, snapshots::add));
+                if (snapshots.isEmpty()) continue;
+                var sample = snapshots.get(random.nextInt(snapshots.size()));
+                switch (random.nextInt(8)) {
+                    case 0 -> sample.sampled(null, 0);
+                    case 1 -> sample.sampled("effect-" + event, event);
+                    case 2 -> sample.sampled("after", 1);
+                    case 3 -> sample.verified(false);
+                    case 4 -> turn.inputCompleted(true);
+                    case 5 -> { if (random.nextInt(10) == 0) turn.cancel(); }
+                    default -> {
+                        if (sample.sampled("after", event)) sample.verified(random.nextBoolean());
+                        else sample.sampled("after", event);
+                    }
+                }
+            }
+            clock.advance(12_000);
+            check(ends.size() == 1 && clock.queue.isEmpty());
+            check(!turn.claimGesture());
+            snapshots.clear();
+            ends.clear();
+        }
     }
 }

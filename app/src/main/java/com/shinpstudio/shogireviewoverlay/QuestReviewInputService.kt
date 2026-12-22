@@ -9,11 +9,9 @@ import android.os.Build
 import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
-import java.nio.ByteBuffer
-import java.security.MessageDigest
 import kotlin.math.roundToInt
 
-/** Optional, explicitly OS-enabled. Never handles input on a playing board. */
+/** For explicitly armed post-game review. Quest focus is not proof of review mode. */
 class QuestReviewInputService : AccessibilityService() {
     internal data class Witness(val id: Int, val bounds: Rect)
     internal data class Ticket(val owner: QuestReviewInputService, val window: Witness,
@@ -35,22 +33,8 @@ class QuestReviewInputService : AccessibilityService() {
             }
             val board = region(geometry)
             val regions = listOf(board, region(hands.first), region(hands.second))
-            val stamp = fingerprint(frame, regions) ?: return null
+            val stamp = QuestCaptureFingerprint.bitmap(frame, regions) ?: return null
             return Ticket(owner, window, board, regions, stamp, SystemClock.elapsedRealtime())
-        }
-
-        internal fun fingerprint(bitmap: Bitmap, areas: List<Rect>): String? {
-            if (areas.any { it.isEmpty || !Rect(0, 0, bitmap.width, bitmap.height).contains(it) }) return null
-            val dig = MessageDigest.getInstance("SHA-256")
-            val row = IntArray(areas.maxOf { it.width() })
-            val bytes = ByteBuffer.allocate(row.size * 4)
-            for (area in areas) for (y in area.top until area.bottom) {
-                bitmap.getPixels(row, 0, area.width(), area.left, y, area.width(), 1)
-                bytes.clear()
-                for (x in 0 until area.width()) bytes.putInt(row[x] and 0xffffff)
-                dig.update(bytes.array(), 0, bytes.position())
-            }
-            return dig.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         }
     }
 
@@ -147,7 +131,7 @@ class QuestReviewInputService : AccessibilityService() {
             if (copy == null) { fail("入力直前の画面を取得できません"); return@snapshot }
             // Never relax the pre-gesture check. No retries of the input itself.
             val same = try {
-                stillCurrent() && fingerprint(copy, ticket.regions) == ticket.stamp
+                stillCurrent() && QuestCaptureFingerprint.bitmap(copy, ticket.regions) == ticket.stamp
             } catch (_: Exception) { false } finally { copy.recycle() }
             if (!same) { fail("解析時と入力直前の盤面が一致しません"); return@snapshot }
             if (!stillFocused(ticket) || SystemClock.elapsedRealtime() - screenshotRequested !in 0..420 ||

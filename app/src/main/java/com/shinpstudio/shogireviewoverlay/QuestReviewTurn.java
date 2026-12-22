@@ -6,27 +6,30 @@ import java.util.function.Consumer;
  * One explicit press, confined to the main looper. The worker only posts events.
  * A turn is never reused. No transition from observation can request another gesture.
  */
-final class QuestReviewTurn {
+public final class QuestReviewTurn {
     interface Timer {
         long now();
         void post(Runnable task, long delayMs);
         void remove(Runnable task);
     }
 
-    enum End { ANALYZED, CONFIRMED, CANCELLED, SCAN_TIMEOUT, INPUT_FAILED, UNCONFIRMED }
-    private enum Phase { SCAN, PRECHECK, GESTURE, WAIT, SNAPSHOT, VERIFY, DONE }
+    enum End { ANALYZED, CONFIRMED, CANCELLED, FRAME_TIMEOUT, SCAN_TIMEOUT, INPUT_FAILED, UNCONFIRMED }
+    private enum Phase { START, FRAME, SCAN, PRECHECK, GESTURE, WAIT, SNAPSHOT, VERIFY, DONE }
 
+    private static final long FRAME_MS = 950;
     private static final long POLL_MS = 360;
     private static final long SNAPSHOT_MS = 850;
     private final Timer timer;
     private final boolean oneMove;
     private final Consumer<End> onEnd;
-    private Phase phase = Phase.SCAN;
+    private Phase phase = Phase.START;
     private long deadline;
     private long settleMs;
     private Consumer<Sample> requestSnapshot;
     private int sequence;
     private long snapshotDeadline;
+    private long frameDeadline;
+    private final Runnable frameTimeout = () -> finish(End.FRAME_TIMEOUT);
     private final Runnable expire = this::expire;
     private final Runnable poll = this::poll;
     private final Runnable missing = () -> sampled(sequence, null, 0);
@@ -47,7 +50,7 @@ final class QuestReviewTurn {
     }
 
     private void expire() {
-        if (phase == Phase.SCAN) finish(End.SCAN_TIMEOUT);
+        if (phase == Phase.START || phase == Phase.FRAME || phase == Phase.SCAN) finish(End.SCAN_TIMEOUT);
         else if (phase == Phase.PRECHECK || phase == Phase.GESTURE) finish(End.INPUT_FAILED);
         else finish(End.UNCONFIRMED);
     }
@@ -63,6 +66,7 @@ final class QuestReviewTurn {
     private void finish(End result) {
         if (phase == Phase.DONE) return;
         phase = Phase.DONE;
+        timer.remove(frameTimeout);
         timer.remove(expire);
         timer.remove(poll);
         timer.remove(missing);
@@ -72,8 +76,36 @@ final class QuestReviewTurn {
 
     void cancel() { finish(End.CANCELLED); }
 
-    void analysisFinished() {
-        if (in(Phase.SCAN)) finish(End.ANALYZED);
+    boolean beginFrame() {
+        if (!in(Phase.START)) return false;
+        phase = Phase.FRAME;
+        frameDeadline = timer.now() + FRAME_MS;
+        timer.post(frameTimeout, FRAME_MS);
+        return true;
+    }
+
+    boolean awaitingFrame() {
+        if (!in(Phase.FRAME)) return false;
+        if (timer.now() < frameDeadline) return true;
+        finish(End.FRAME_TIMEOUT);
+        return false;
+    }
+
+    boolean acceptFrame() {
+        if (!awaitingFrame()) return false;
+        timer.remove(frameTimeout);
+        phase = Phase.SCAN;
+        return true;
+    }
+
+    // Exactly one worker result may offer the optional handoff to input.
+    void analysisReady(Runnable handle) {
+        if (!in(Phase.SCAN)) return;
+        try {
+            handle.run();
+        } finally {
+            if (in(Phase.SCAN)) finish(End.ANALYZED);
+        }
     }
 
     boolean beginInput(String before, boolean promotion, Consumer<Sample> snapshot) {
@@ -117,7 +149,7 @@ final class QuestReviewTurn {
     }
 
     // Read-only port for the verifier. No gesture, analysis or new input APIs.
-    final class Sample {
+    public final class Sample {
         final int id;
         private Sample(int id) { this.id = id; }
         boolean awaiting() { return QuestReviewTurn.this.awaiting(id); }
