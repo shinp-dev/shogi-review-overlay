@@ -26,7 +26,11 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
     private val cache = BoardAlignment.CnnCache()
     private var pixelsBuffer = IntArray(0)
     private var cacheGeometry = ""
-    fun clearCache() { cache.clear(); cacheGeometry = ""; v8?.resetBoardCache() }
+    fun clearCache(keepExactTiles: Boolean = false) {
+        cache.clear()
+        cacheGeometry = ""
+        if (!keepExactTiles) v8?.resetBoardCache()
+    }
 
     private val questHands: QuestHandRecognizer = QuestHandRecognizer(
         context.assets.open("shogi_quest_hand_icons_v1.txt")

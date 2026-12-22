@@ -6,20 +6,31 @@ import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
+
+/** Callback transfers exclusive ownership of the software bitmap to its receiver. */
+internal class QuestWindowShot(val bitmap: Bitmap, val stamp: String, val token: Long)
 
 /** For explicitly armed post-game review. Quest focus is not proof of review mode. */
 class QuestReviewInputService : AccessibilityService() {
+    private val main = Handler(Looper.getMainLooper())
+    private val pacer = QuestScreenshotPacer()
+
     internal data class Witness(val id: Int, val bounds: Rect)
     internal data class Ticket(val owner: QuestReviewInputService, val window: Witness,
-                               val board: Rect, val regions: List<Rect>, val stamp: String, val at: Long)
+                               val board: Rect, val regions: List<Rect>, val at: Long)
 
     companion object {
         @Volatile private var service: QuestReviewInputService? = null
         internal fun connected(): Boolean = service != null
+        // Shared across reconnects so even a late hardware-buffer callback can run and close it.
+        private val copies = Executors.newSingleThreadExecutor { task -> Thread(task, "quest-window-copy") }
         private const val QUEST = "fm.wars.shogiquest"
 
         internal fun begin(frame: Bitmap, geometry: BoardRect, hands: Pair<BoardRect, BoardRect>?): Ticket? {
@@ -33,8 +44,7 @@ class QuestReviewInputService : AccessibilityService() {
             }
             val board = region(geometry)
             val regions = listOf(board, region(hands.first), region(hands.second))
-            val stamp = QuestCaptureFingerprint.bitmap(frame, regions) ?: return null
-            return Ticket(owner, window, board, regions, stamp, SystemClock.elapsedRealtime())
+            return Ticket(owner, window, board, regions, SystemClock.elapsedRealtime())
         }
     }
 
@@ -64,49 +74,68 @@ class QuestReviewInputService : AccessibilityService() {
         runCatching { reviewWindow() == ticket.window }.getOrDefault(false)
 
     /** One delivery per request, including synchronous errors and buffer-copy failures. */
-    internal fun snapshot(ticket: Ticket, result: (Bitmap?, Long) -> Unit) {
-        if (Build.VERSION.SDK_INT < 34 || !stillFocused(ticket)) {
-            result(null, 0L)
+    internal fun snapshot(ticket: Ticket, current: () -> Boolean, result: (QuestWindowShot?) -> Unit) {
+        if (Build.VERSION.SDK_INT < 34 || !current() || !stillFocused(ticket)) {
+            result(null)
+            return
+        }
+        val delay = pacer.acquireOrDelay(SystemClock.uptimeMillis())
+        if (delay > 0) {
+            // The existing preflight and sample deadlines include this delay.
+            main.postDelayed({ snapshot(ticket, current, result) }, delay)
             return
         }
         var delivered = false
-        fun deliver(bitmap: Bitmap?, token: Long) {
-            if (delivered) { bitmap?.recycle(); return }
+        fun deliver(shot: QuestWindowShot?) {
+            if (delivered) { shot?.bitmap?.recycle(); return }
             delivered = true
-            if (bitmap == null || !stillFocused(ticket) ||
-                bitmap.width != ticket.window.bounds.width() || bitmap.height != ticket.window.bounds.height()) {
-                bitmap?.recycle()
-                result(null, 0L)
-            } else result(bitmap, token)
+            if (shot == null || !stillFocused(ticket)) {
+                shot?.bitmap?.recycle()
+                result(null)
+            } else result(shot)
         }
         try {
-            takeScreenshotOfWindow(ticket.window.id, mainExecutor, object : TakeScreenshotCallback {
+            takeScreenshotOfWindow(ticket.window.id, copies, object : TakeScreenshotCallback {
                 override fun onFailure(errorCode: Int) {
                     android.util.Log.w("ShogiReviewOneMove", "window capture failed code=$errorCode")
-                    deliver(null, 0L)
+                    mainExecutor.execute { deliver(null) }
                 }
+
                 override fun onSuccess(screenshot: ScreenshotResult) {
-                    val copy = try {
-                        screenshot.hardwareBuffer.use { buffer ->
+                    // No window or view access here. Focus is rechecked on delivery.
+                    val shot = try {
+                        val copy = screenshot.hardwareBuffer.use { buffer ->
                             Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)?.let { hw ->
                                 try { hw.copy(Bitmap.Config.ARGB_8888, false) } finally { hw.recycle() }
                             }
                         }
+                        copy?.let { stampCopy(it, ticket, screenshot.timestamp) }
                     } catch (error: Exception) {
                         android.util.Log.w("ShogiReviewOneMove", "window copy failed", error)
                         null
                     }
-                    deliver(copy, screenshot.timestamp)
+                    mainExecutor.execute { deliver(shot) }
                 }
             })
         } catch (error: Exception) {
             android.util.Log.w("ShogiReviewOneMove", "window request failed", error)
-            deliver(null, 0L)
+            deliver(null)
+        }
+    }
+
+    private fun stampCopy(copy: Bitmap, ticket: Ticket, token: Long): QuestWindowShot? {
+        var transferred = false
+        try {
+            if (copy.width != ticket.window.bounds.width() || copy.height != ticket.window.bounds.height()) return null
+            val stamp = QuestCaptureFingerprint.bitmap(copy, ticket.regions) ?: return null
+            return QuestWindowShot(copy, stamp, token).also { transferred = true }
+        } finally {
+            if (!transferred) copy.recycle()
         }
     }
 
     internal fun tryMove(
-        ticket: Ticket, position: ShogiPosition, move: ShogiMove, handCrops: List<HandCropBox>,
+        ticket: Ticket, originalStamp: String, suggestion: ReviewAnalysis.Suggestion,
         stillCurrent: () -> Boolean, claimGesture: () -> Boolean, report: (String) -> Unit,
         complete: (Boolean) -> Unit,
     ) {
@@ -117,8 +146,8 @@ class QuestReviewInputService : AccessibilityService() {
             fail("検討画面が切り替わりました")
             return
         }
-        val legal = ShogiRules.legalMoves(position)
-        if (move !in legal || move.from == move.to) { complete(false); return }
+        val (position, move, handCrops, expected, legal) = suggestion
+        if (move !in legal || expected.isEmpty() || move.from == move.to) { complete(false); return }
         val source = move.from
         val drop = if (source == null) {
             val tray = ticket.regions[if (position.turn == Side.WHITE) 1 else 2]
@@ -127,12 +156,11 @@ class QuestReviewInputService : AccessibilityService() {
                 ?: run { fail("持ち駒の位置が確定できません"); return }
         } else null
         val screenshotRequested = SystemClock.elapsedRealtime()
-        snapshot(ticket) { copy, _ ->
-            if (copy == null) { fail("入力直前の画面を取得できません"); return@snapshot }
-            // Never relax the pre-gesture check. No retries of the input itself.
-            val same = try {
-                stillCurrent() && QuestCaptureFingerprint.bitmap(copy, ticket.regions) == ticket.stamp
-            } catch (_: Exception) { false } finally { copy.recycle() }
+        snapshot(ticket, stillCurrent) { shot ->
+            if (shot == null) { fail("入力直前の画面を取得できません"); return@snapshot }
+            // No retry or tolerance before dispatch. The main looper owns the last focus/time checks.
+            shot.bitmap.recycle()
+            val same = shot.stamp == originalStamp
             if (!same) { fail("解析時と入力直前の盤面が一致しません"); return@snapshot }
             if (!stillFocused(ticket) || SystemClock.elapsedRealtime() - screenshotRequested !in 0..420 ||
                 !stillCurrent() || !claimGesture()) { complete(false); return@snapshot }

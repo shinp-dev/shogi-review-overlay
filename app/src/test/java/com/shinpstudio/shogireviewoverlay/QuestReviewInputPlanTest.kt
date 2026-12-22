@@ -29,4 +29,15 @@ class QuestReviewInputPlanTest {
         assertTrue(choices.any { it.board == ShogiRules.apply(state,regular).board })
         assertEquals(choices,QuestReviewInputPlan.outcomes(state,regular))
     }
+
+    @Test fun suppliedLegalSetIsUsedForBothEligibilityAndAlternatives() {
+        val state = Sfen.parse("4k4/9/9/4P4/9/9/9/9/4K4 b - 1")
+        val move = MoveParser.fromUsi("5d5c+")
+        val other = MoveParser.fromUsi("5d5c")
+        assertTrue(QuestReviewInputPlan.outcomes(state, move, listOf(other)).isEmpty())
+        assertEquals(listOf(ShogiRules.apply(state, move)),
+            QuestReviewInputPlan.outcomes(state, move, listOf(move)))
+        assertEquals(QuestReviewInputPlan.outcomes(state, move),
+            QuestReviewInputPlan.outcomes(state, move, ShogiRules.legalMoves(state)))
+    }
 }

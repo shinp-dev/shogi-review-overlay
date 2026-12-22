@@ -58,7 +58,7 @@ public class QuestReviewTurnTest {
 
     private boolean take(String stamp, long token) {
         int count = snapshots.size();
-        clock.advance(360);
+        clock.advance(count == 0 ? 200 : 300);
         check(snapshots.size() == count + 1);
         return snapshots.get(count).sampled(stamp, token);
     }
@@ -86,8 +86,8 @@ public class QuestReviewTurnTest {
     @Test public void lostCallbackDoesNotStopFurtherPollsOrAcceptLateEvidence() {
         moved(false);
         check(!take("effect", 1));
-        clock.advance(360); // request 2: no callback
-        clock.advance(850 + 360);
+        clock.advance(300); // request 2: no callback
+        clock.advance(850 + 300);
         check(snapshots.size() == 3 && snapshots.get(2).id == 3);
         check(!snapshots.get(1).sampled("after", 99)); // would poison later timestamps
         check(!snapshots.get(2).sampled("after", 3));
@@ -117,8 +117,8 @@ public class QuestReviewTurnTest {
 
     @Test public void continuousEffectNeverConfirms() {
         moved(false);
-        for (int i = 1; i <= 12; i++) check(!take("effect" + i, i));
-        clock.advance(180);
+        for (int i = 1; i <= 15; i++) check(!take("effect" + i, i));
+        clock.advance(100);
         ended(UNCONFIRMED);
     }
 
@@ -229,7 +229,7 @@ public class QuestReviewTurnTest {
 
     @Test public void revisionChangeCannotReleaseNextTurn() {
         moved(false);
-        clock.advance(360);
+        clock.advance(200);
         QuestReviewTurn stale = turn;
         var old = snapshots.get(0);
         stale.cancel();
@@ -238,7 +238,7 @@ public class QuestReviewTurnTest {
         snapshots.clear();
         turn = new QuestReviewTurn(clock, true, ends::add);
         moved(false);
-        clock.advance(360);
+        clock.advance(200);
         check(!old.sampled("after", 1));
         old.verified(true);
         stale.analysisReady(() -> { throw new AssertionError(); });
@@ -318,5 +318,141 @@ public class QuestReviewTurnTest {
             snapshots.clear();
             ends.clear();
         }
+    }
+
+    @Test public void controllerWaits200Then300BeforeImageVerification() {
+        moved(false);
+        clock.advance(199);
+        check(snapshots.isEmpty());
+        clock.advance(1);
+        var first = snapshots.get(0);
+        check(!first.sampled("after", 1000) && first.mayPrepare());
+        first.verified(true);
+        clock.advance(299);
+        check(snapshots.size() == 1 && ends.isEmpty());
+        clock.advance(1);
+        var second = snapshots.get(1);
+        check(second.sampled("after", 1300) && second.confirms(first));
+        check(clock.time == 500 && ends.isEmpty() && !second.mayPrepare());
+        second.verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void changedEffectRejectsThePreparedBoard() {
+        moved(false);
+        check(!take("effect", 1));
+        var effect = snapshots.get(0);
+        check(effect.mayPrepare());
+        check(!take("after", 2));
+        var after = snapshots.get(1);
+        check(after.mayPrepare() && !after.confirms(effect));
+        check(take("after", 3));
+        var stable = snapshots.get(2);
+        check(!stable.confirms(effect) && stable.confirms(after));
+        effect.verified(true);
+        check(ends.isEmpty());
+        stable.verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void duplicateAndPreMoveFramesCannotSupplyPreparedEvidence() {
+        moved(false);
+        check(!take("before", 1));
+        check(!snapshots.get(0).mayPrepare());
+        check(!take("after", 2));
+        var first = snapshots.get(1);
+        check(!take("after", 2));
+        check(!snapshots.get(2).mayPrepare());
+        check(take("after", 3));
+        var stable = snapshots.get(3);
+        check(!stable.confirms(first) && !stable.confirms(snapshots.get(2)));
+        stable.verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void slowFirstReplyDoesNotShortenStabilityWindow() {
+        moved(false);
+        clock.advance(200 + 170);
+        check(!snapshots.get(0).sampled("after", 5));
+        clock.advance(299);
+        check(snapshots.size() == 1);
+        clock.advance(1);
+        check(snapshots.get(1).sampled("after", 6));
+        snapshots.get(1).verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void missingSnapshotDiscardsSpeculationAndLateReply() {
+        moved(false);
+        check(!take("after", 1));
+        var old = snapshots.get(0);
+        clock.advance(300 + 850);
+        check(!snapshots.get(1).sampled("after", 2));
+        check(!take("after", 3));
+        check(take("after", 4));
+        var stable = snapshots.get(3);
+        check(!stable.confirms(old) && stable.confirms(snapshots.get(2)));
+        stable.verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void fastRepliesRespectAndroidWindowIntervalAndNextPress() {
+        var pacer = new QuestScreenshotPacer();
+        // Preflight followed by the 143 ms gesture, then a zero-latency pair.
+        check(pacer.acquireOrDelay(0) == 0);
+        clock.advance(143);
+        moved(false);
+        clock.advance(200);
+        check(pacer.acquireOrDelay(clock.now()) == 0);
+        var first = snapshots.get(0);
+        check(!first.sampled("after", clock.now()));
+        clock.advance(300);
+        long delay = pacer.acquireOrDelay(clock.now());
+        check(delay == 40);
+        clock.advance(delay);
+        check(pacer.acquireOrDelay(clock.now()) == 0);
+        var second = snapshots.get(1);
+        check(second.sampled("after", clock.now()) && second.confirms(first));
+        check(clock.now() - 143 == 540);
+        second.verified(true);
+        check(pacer.acquireOrDelay(clock.now() + 333) == 7);
+        check(pacer.acquireOrDelay(clock.now() + 340) == 0);
+        ended(CONFIRMED);
+    }
+
+    @Test public void captureWorkOverlapsTheMinimumRequestInterval() {
+        var pacer = new QuestScreenshotPacer();
+        moved(false);
+        clock.advance(200);
+        check(pacer.acquireOrDelay(clock.now()) == 0);
+        clock.advance(63);
+        check(!snapshots.get(0).sampled("after", 200));
+        clock.advance(300);
+        check(pacer.acquireOrDelay(clock.now()) == 0);
+        check(snapshots.get(1).sampled("after", 563));
+        snapshots.get(1).verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void rejectedPairAndNewTurnCannotReusePreparedObservation() {
+        moved(false);
+        check(!take("after", 1));
+        var old = snapshots.get(0);
+        check(take("after", 2));
+        snapshots.get(1).verified(false);
+        check(!take("after", 3));
+        check(take("after", 4));
+        check(!snapshots.get(3).confirms(old));
+        snapshots.get(3).verified(true);
+        ended(CONFIRMED);
+        snapshots.clear();
+        ends.clear();
+        turn = new QuestReviewTurn(clock, true, ends::add);
+        moved(false);
+        check(!take("after", 1));
+        check(take("after", 2));
+        check(!snapshots.get(1).confirms(old));
+        snapshots.get(1).verified(true);
+        ended(CONFIRMED);
     }
 }

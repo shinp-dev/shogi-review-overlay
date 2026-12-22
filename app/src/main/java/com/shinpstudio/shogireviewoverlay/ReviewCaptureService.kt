@@ -33,6 +33,14 @@ class ReviewCaptureService : Service() {
         @Volatile private var running: ReviewCaptureService? = null
         internal fun isScanBusy() = running?.active != null
 
+        internal fun prepareEngine() {
+            val service = running ?: return
+            if (OverlayService.reviewArmed && !service.stopped && service.active == null &&
+                service.appWindow?.availability == AppWindowCapture.Availability.READY) {
+                service.workers.acquire()?.warmUp()
+            }
+        }
+
         internal fun disarm() {
             running?.active?.takeIf { it.oneMove }?.cycle?.cancel()
         }
@@ -79,6 +87,8 @@ class ReviewCaptureService : Service() {
     private inner class CaptureRequest(
         val turn: Side, val motionOnly: Boolean, val oneMove: Boolean, val owner: ReviewWorker,
     ) {
+        val startedAt = SystemClock.elapsedRealtime()
+        var gestureAt: Long? = null
         val revision = captureRevision
         val armGeneration = OverlayService.reviewArmGeneration.get()
         val generation = OverlayService.labGenerations.next()
@@ -131,7 +141,10 @@ class ReviewCaptureService : Service() {
             endCapture(request)
             if (result != QuestReviewTurn.End.ANALYZED) invalidateCaptureLab()
             if (request.owner.inFlight) workers.retire(request.owner)
-            Log.i(TAG, "turn=${request.generation} revision=${request.revision} end=$result")
+            val now = SystemClock.elapsedRealtime()
+            val settleMs = request.gestureAt?.let { now - it }
+            Log.i(TAG, "turn=${request.generation} revision=${request.revision} end=$result " +
+                "total_ms=${now - request.startedAt} settle_ms=$settleMs")
             if (!valid(request.revision)) return
             if (result != QuestReviewTurn.End.ANALYZED) {
                 sendOverlay(Intent(this, OverlayService::class.java).apply { action = OverlayService.ACTION_CLEAR })
@@ -152,24 +165,28 @@ class ReviewCaptureService : Service() {
 
     // Only this method may hand a final suggestion to the accessibility service.
     private fun beginInput(request: CaptureRequest, ticket: QuestReviewInputService.Ticket,
-                           geometry: BoardRect, hands: Pair<BoardRect, BoardRect>, suggestion: ReviewAnalysis.Suggestion) {
-        val (position, move, handCrops, expected) = suggestion
+                           stamp: String, geometry: BoardRect, hands: Pair<BoardRect, BoardRect>,
+                           suggestion: ReviewAnalysis.Suggestion) {
+        val expected = suggestion.expected
         if (expected.isEmpty()) return
         val cycle = request.cycle
         val current = { active === request && request.current() }
         val verifier = QuestInputVerifier(
             request.generation, request.owner, geometry, hands, expected, ticket.regions,
-            snapshot = { callback -> ticket.owner.snapshot(ticket, callback) },
+            snapshot = { valid, callback -> ticket.owner.snapshot(ticket, valid, callback) },
             projection = { appWindow?.latestFrame }, current = current,
         )
-        if (!cycle.beginInput(ticket.stamp, move.promote || expected.size > 1, verifier::observe)) return
+        if (!cycle.beginInput(stamp, suggestion.move.promote || expected.size > 1, verifier::observe)) return
         try {
-            ticket.owner.tryMove(ticket, position, move, handCrops, current,
+            ticket.owner.tryMove(ticket, stamp, suggestion, current,
                 cycle::claimGesture, { reason ->
                     request.inputError = "1手入力に失敗：$reason"
                     Log.i(TAG, "turn=${request.generation} skip=$reason")
                 }) { dispatched ->
-                Log.d(TAG, "turn=${request.generation} gesture_completed=$dispatched")
+                val now = SystemClock.elapsedRealtime()
+                if (dispatched) request.gestureAt = now
+                Log.d(TAG, "turn=${request.generation} gesture_completed=$dispatched " +
+                    "press_to_gesture_ms=${now - request.startedAt}")
                 cycle.inputCompleted(dispatched)
             }
         } catch (error: Exception) {
@@ -300,6 +317,7 @@ class ReviewCaptureService : Service() {
         captureRevision++
         active?.cycle?.cancel()
         invalidateCaptureLab()
+        if (availability == AppWindowCapture.Availability.READY) prepareEngine()
         val message = appCaptureStatus(availability)
         OverlaySettings.preferences(this).edit().putString("last_auto_status", message).apply()
         sendOverlay(Intent(this, OverlayService::class.java).apply {
@@ -405,21 +423,25 @@ class ReviewCaptureService : Service() {
                 request.motionOnly, request.oneMove, geometry, hands, skipReason, lastSquare)
             Log.d(TAG, "turn=${request.generation} fresh_frame_received")
             request.owner.submit(bitmap, compute = {
-                request.owner.analysis.analyze(bitmap, query, request::current,
+                val stamp = input?.let { QuestCaptureFingerprint.bitmap(bitmap, it.regions) }
+                val suggestion = request.owner.analysis.analyze(bitmap, query, request::current,
                     publish = { intent, presentation ->
                         if (presentation == null) OverlayService.deliver(intent, overlayEpoch, request::current)
                         else OverlayService.deliverLab(intent, overlayEpoch, presentation, request::current)
                     },
                     onStatus = { message -> main.post { if (request.current()) saveStatus(message, request.revision) } },
                     onSkip = { reason -> main.post { if (request.current()) reportInput(reason) } })
+                suggestion to stamp
             }) { result ->
                 if (active !== request) return@submit
                 if (!request.current()) { request.cycle.cancel(); return@submit }
                 request.cycle.analysisReady {
                     try {
-                        val suggestion = result.getOrThrow()
-                        if (suggestion != null && input != null && hands != null)
-                            beginInput(request, input, geometry, hands, suggestion)
+                        val (suggestion, stamp) = result.getOrThrow()
+                        if (suggestion != null && input != null && hands != null) {
+                            if (stamp == null) reportInput("盤面枠と持ち駒枠を確認してください")
+                            else beginInput(request, input, stamp, geometry, hands, suggestion)
+                        }
                     } catch (error: Exception) {
                         Log.e(TAG, "Review scan failed", error)
                         saveStatus("局面解析に失敗: " + error.javaClass.simpleName, request.revision)

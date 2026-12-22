@@ -17,7 +17,8 @@ public final class QuestReviewTurn {
     private enum Phase { START, FRAME, SCAN, PRECHECK, GESTURE, WAIT, SNAPSHOT, VERIFY, DONE }
 
     private static final long FRAME_MS = 950;
-    private static final long POLL_MS = 360;
+    private static final long FIRST_SAMPLE_MS = 200;
+    private static final long STABLE_MS = 300;
     private static final long SNAPSHOT_MS = 850;
     private final Timer timer;
     private final boolean oneMove;
@@ -27,12 +28,14 @@ public final class QuestReviewTurn {
     private long settleMs;
     private Consumer<Sample> requestSnapshot;
     private int sequence;
+    // Identity of the latest eligible first observation. Never shared between turns.
+    private Sample candidate;
     private long snapshotDeadline;
     private long frameDeadline;
     private final Runnable frameTimeout = () -> finish(End.FRAME_TIMEOUT);
     private final Runnable expire = this::expire;
     private final Runnable poll = this::poll;
-    private final Runnable missing = () -> sampled(sequence, null, 0);
+    private final Runnable missing = () -> sampled(new Sample(sequence), null, 0);
     private Stability evidence;
 
     QuestReviewTurn(Timer timer, boolean oneMove, Consumer<End> onEnd) {
@@ -71,6 +74,7 @@ public final class QuestReviewTurn {
         timer.remove(poll);
         timer.remove(missing);
         requestSnapshot = null;
+        candidate = null;
         onEnd.accept(result);
     }
 
@@ -135,7 +139,7 @@ public final class QuestReviewTurn {
 
     private void again() {
         phase = Phase.WAIT;
-        timer.post(poll, POLL_MS);
+        timer.post(poll, sequence == 0 ? FIRST_SAMPLE_MS : STABLE_MS);
     }
 
     private void poll() {
@@ -151,9 +155,12 @@ public final class QuestReviewTurn {
     // Read-only port for the verifier. No gesture, analysis or new input APIs.
     public final class Sample {
         final int id;
+        private Sample predecessor;
         private Sample(int id) { this.id = id; }
         boolean awaiting() { return QuestReviewTurn.this.awaiting(id); }
-        boolean sampled(String stamp, long token) { return QuestReviewTurn.this.sampled(id, stamp, token); }
+        boolean sampled(String stamp, long token) { return QuestReviewTurn.this.sampled(this, stamp, token); }
+        boolean mayPrepare() { return candidate == this && phase == Phase.WAIT; }
+        boolean confirms(Sample prior) { return prior != null && predecessor == prior; }
         void verified(boolean matches) { QuestReviewTurn.this.verified(id, matches); }
         void cancel() { if (id == sequence) QuestReviewTurn.this.cancel(); }
     }
@@ -162,15 +169,22 @@ public final class QuestReviewTurn {
         return id == sequence && in(Phase.SNAPSHOT);
     }
 
-    // Returns true exactly when ownership of the bitmap passes to verification.
-    private boolean sampled(int id, String stamp, long token) {
-        if (!awaiting(id)) return false;
+    // Only a stable pair may enter VERIFY. Speculation never advances the turn.
+    private boolean sampled(Sample sample, String stamp, long token) {
+        if (!awaiting(sample.id)) return false;
         timer.remove(missing);
-        if (timer.now() >= snapshotDeadline || stamp == null) {
+        Sample prior = candidate;
+        candidate = null;
+        long now = timer.now();
+        if (now >= snapshotDeadline || stamp == null) {
             evidence.reject();
-        } else if (evidence.observe(stamp, timer.now(), token)) {
+        } else if (evidence.observe(stamp, now, token)) {
+            // A duplicate or failed request between the observations loses the fast path.
+            sample.predecessor = prior;
             phase = Phase.VERIFY;
             return true;
+        } else if (evidence.isFirst(now, token)) {
+            candidate = sample;
         }
         again();
         return false;
@@ -196,6 +210,9 @@ public final class QuestReviewTurn {
         Stability(String before) { this.before = before; }
 
         void reject() { prior = null; }
+        boolean isFirst(long now, long token) {
+            return prior != null && firstAt == now && lastAt == now && lastToken == token;
+        }
 
         boolean observe(String stamp, long at, long token) {
             if (at <= lastAt || token <= lastToken) return false;
@@ -210,7 +227,7 @@ public final class QuestReviewTurn {
                 firstAt = at;
                 return false;
             }
-            return at - firstAt >= 300;
+            return at - firstAt >= STABLE_MS;
         }
     }
 }

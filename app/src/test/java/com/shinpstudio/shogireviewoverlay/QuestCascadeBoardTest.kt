@@ -52,4 +52,23 @@ class QuestCascadeBoardTest {
         pipeline.read(p,structure,glyph)
         assertEquals(listOf(81,81,81,81),batches)
     }
+
+    @Test fun strictVerificationReusesOnlyIdenticalInputsAndResetForcesAllCells() {
+        val pipeline = QuestCascadeBoard(exactTiles = true)
+        val batches = mutableListOf<Int>()
+        val structure = QuestCascadeBoard.Classifier { _, n ->
+            batches += n
+            FloatArray(n * 3) { if (it % 3 == 0) 10f else 0f }
+        }
+        val glyph = QuestCascadeBoard.Classifier { _, _ -> error("empty") }
+        val board = pixels()
+        pipeline.read(board, structure, glyph)
+        pipeline.read(pixels(), structure, glyph)
+        for (y in 0 until 40) for (x in 0 until 40) board.pixels[y * 360 + x] = 0xb99869
+        pipeline.read(board, structure, glyph)
+        pipeline.read(board, structure, glyph)
+        pipeline.reset()
+        pipeline.read(board, structure, glyph)
+        assertEquals(listOf(81, 1, 81), batches)
+    }
 }

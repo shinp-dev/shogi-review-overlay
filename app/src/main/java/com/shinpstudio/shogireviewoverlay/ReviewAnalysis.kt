@@ -13,7 +13,8 @@ internal class ReviewAnalysis(
     private val engine: UsiEngine,
 ) {
     data class Suggestion(val position: ShogiPosition, val move: ShogiMove,
-                          val handCrops: List<HandCropBox>, val expected: List<ShogiPosition>)
+                          val handCrops: List<HandCropBox>, val expected: List<ShogiPosition>,
+                          val legal: List<ShogiMove>)
 
     private data class TraceFrame(val revision: Long, val box: BoardRect, val frame: ShogiPosition, val at: Long)
     private data class TraceExpected(val revision: Long, val frame: ShogiPosition, val candidate: Candidate)
@@ -188,7 +189,8 @@ internal class ReviewAnalysis(
                 return null
             }
             val move = values.first().move
-            return Suggestion(position, move, state.handCrops, QuestReviewInputPlan.outcomes(position, move))
+            val expected = QuestReviewInputPlan.outcomes(position, move, legalMoves)
+            return Suggestion(position, move, state.handCrops, expected, legalMoves)
         } catch (error: Exception) {
             if (!current()) return null
             sendResult(diagnostics)

@@ -42,7 +42,7 @@ internal class V8Recognition(
             "shogi_quest_templates_v1.txt", "shogi_quest_variants_v1.txt", "shogi_quest_promoted_v1.txt"
         ).joinToString("\n") { name -> contextAssets.open(name).bufferedReader().use { it.readText() } })
     }
-    private val cascade = QuestCascadeBoard()
+    private val cascade = QuestCascadeBoard(exactTiles = true)
     private var cascadeFrame: Triple<Int, Int, Crop>? = null
     fun resetBoardCache() {
         cascade.reset()

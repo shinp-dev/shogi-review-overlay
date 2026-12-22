@@ -7,26 +7,29 @@ import kotlin.math.max
 import kotlin.math.round
 
 /**
- * Quest board only: tolerant tile difference -> empty -> orientation -> glyph.
- * Each accepted descriptor stays anchored to its last classified image, so
- * incremental changes cannot accumulate unnoticed against a rolling reference.
+ * Quest board only. Classify occupancy, orientation and glyph only for changed cells.
+ * Live verification compares the exact classifier input. Replay descriptors stay
+ * anchored to the last classification so small changes cannot accumulate unseen.
  */
-internal class QuestCascadeBoard {
+internal class QuestCascadeBoard(private val exactTiles: Boolean = false) {
     fun interface Classifier {
         fun logits(input: FloatArray, batch: Int): FloatArray
     }
 
     private val anchors = arrayOfNulls<FloatArray>(CELLS)
+    private val tiles = arrayOfNulls<IntArray>(CELLS)
     private val labels = IntArray(CELLS)
     private var frames = 0
 
     fun reset() {
         anchors.fill(null)
+        tiles.fill(null)
         labels.fill(0)
         frames = 0
     }
 
-    private data class Changed(val index: Int, val color: FloatArray, val descriptor: FloatArray)
+    private data class Changed(val index: Int, val color: FloatArray,
+                               val descriptor: FloatArray? = null, val tile: IntArray? = null)
 
     fun read(source: V8ImageInput.Rgb, structure: Classifier, glyph: Classifier): IntArray {
         val all = frames % 20 == 0
@@ -41,6 +44,14 @@ internal class QuestCascadeBoard {
             val top = round((y + .08) * h).toInt()
             val bottom = round((y + .92) * h).toInt()
             val tile = V8ImageInput.tile(source, left, top, right, bottom, SIZE)
+            if (exactTiles) {
+                // Compare every sampled input pixel. Motion labels and subtle changes
+                // must not be hidden by the tolerant descriptor used in replay mode.
+                if (all || !tile.contentEquals(tiles[cell])) {
+                    changed.add(Changed(cell, color(tile), tile = tile))
+                }
+                continue
+            }
             val color = color(tile)
             val descriptor = descriptor(color)
             val previous = anchors[cell]
@@ -85,6 +96,7 @@ internal class QuestCascadeBoard {
             // Publish atomically only after both model runs succeeded.
             changed.forEachIndexed { i, value ->
                 anchors[value.index] = value.descriptor
+                tiles[value.index] = value.tile
                 labels[value.index] = selected[i]
             }
         }

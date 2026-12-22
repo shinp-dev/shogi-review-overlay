@@ -5,33 +5,52 @@ import android.graphics.Bitmap
 import android.os.Handler
 import java.util.concurrent.Executors
 
-/** Owns the serial native resources. Only submit/retire and completion run on main. */
+/** Owns a serial analysis queue. Scheduling and completion run on the main looper. */
 internal class ReviewWorker(private val context: Context, private val main: Handler) {
     private val executor = Executors.newSingleThreadExecutor()
     private val model = lazy { ShogiScreenRecognizer(context) }
     private val usi = lazy { UsiEngine(context, keepAlive = true) }
     val recognizer by model
     val analysis by lazy { ReviewAnalysis(context, recognizer, usi.value) }
-    var inFlight = false
-        private set
+    @Volatile private var retired = false
+    private var warmRequested = false
+
+    // One optional handshake per worker. Recognition and book hits do not wait
+    // for it. UsiEngine serializes process access including retirement.
+    fun warmUp() {
+        if (warmRequested || retired) return
+        warmRequested = true
+        val engine = usi.value
+        Thread({
+            try { engine.warmUp { !retired } }
+            catch (error: Exception) { android.util.Log.w("ShogiPerf", "Engine warm-up skipped", error) }
+        }, "shogi-review-start").start()
+    }
+
+    // Count on main. A final comparison may queue behind one speculative read,
+    // but two image tasks never use the recognizer concurrently.
+    private var pending = 0
+    val inFlight get() = pending != 0
+    val usesV8 get() = OverlaySettings.useV8(context)
     val terminated get() = executor.isTerminated
 
     // On acceptance this takes ownership of every bitmap until compute returns.
     fun <T> submit(vararg images: Bitmap, compute: () -> T, done: (Result<T>) -> Unit) {
-        check(!inFlight)
+        check(pending < 2)
         executor.execute {
             val result = try { Result.success(compute()) }
                 catch (error: Exception) { Result.failure<T>(error) }
                 finally { images.forEach { it.recycle() } }
             main.post {
-                inFlight = false
+                pending--
                 done(result)
             }
         }
-        inFlight = true
+        pending++
     }
 
     fun retire() {
+        retired = true
         executor.execute {
             try { if (model.isInitialized()) recognizer.close() }
             finally { if (usi.isInitialized()) usi.value.close() }

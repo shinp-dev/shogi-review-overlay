@@ -453,7 +453,7 @@ class OverlayService : Service() {
             reviewArmed = false
             setOnCheckedChangeListener { _, checked ->
                 reviewArmed = checked
-                if (!checked) ReviewCaptureService.disarm()
+                if (checked) ReviewCaptureService.prepareEngine() else ReviewCaptureService.disarm()
             }
             panel.addView(this, LinearLayout.LayoutParams(-1, -2))
         } else null

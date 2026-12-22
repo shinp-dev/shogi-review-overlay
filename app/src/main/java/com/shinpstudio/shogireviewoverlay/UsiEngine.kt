@@ -27,7 +27,35 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
 
     private class Session(val process: Process, val reader: BufferedReader,
                           val writer: BufferedWriter, val executor: java.util.concurrent.ExecutorService,
-                          val options: List<String>, val engine: LabEngine)
+                          val options: List<String>, val engine: LabEngine) {
+        fun send(command: String) = synchronized(writer) {
+            writer.write(command)
+            writer.newLine()
+            writer.flush()
+        }
+
+        private fun awaitLine(expected: String, timeoutMs: Long) {
+            val task = executor.submit {
+                while (true) {
+                    val line = reader.readLine() ?: error("エンジンが終了しました: $expected")
+                    if (line.trim() == expected) return@submit
+                }
+            }
+            task.get(timeoutMs, TimeUnit.MILLISECONDS)
+        }
+
+        fun initialize() {
+            send("usi")
+            awaitLine("usiok", 4500)
+            options.forEach { send(it) }
+            send("setoption name USI_OwnBook value false")
+            send("setoption name BookFile value no_book")
+            send("isready")
+            awaitLine("readyok", 7000)
+            send("usinewgame")
+        }
+    }
+
     private var session: Session? = null
 
     @Synchronized override fun close() {
@@ -45,7 +73,6 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
         active.executor.shutdownNow()
     }
 
-    @Synchronized
     internal fun analyze(sfen: String, position: ShogiPosition, count: Int, millis: Int,
                 onProgress: ((List<Candidate>) -> Unit)? = null,
                 legalMoves: List<ShogiMove> = ShogiRules.legalMoves(position),
@@ -78,6 +105,46 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
         }
     }
 
+    // Only a handshake. Position and go are exclusive to an explicit analysis on a book miss.
+    @Synchronized
+    internal fun warmUp(current: () -> Boolean) {
+        if (!keepAlive || session != null || !current()) return
+        val commands = UsiSearchCommands(OverlaySettings.count(context), LabEngines.thinkMillis(context),
+            OverlaySettings.threads(context), OverlaySettings.hashMb(context))
+        readySession(LabEngines.selected(context), commands, commands.candidateCount)
+    }
+
+    // Called under the engine lock. Always re-check options, even for a prepared process.
+    private fun readySession(engine: LabEngine, commands: UsiSearchCommands, wanted: Int): Session {
+        check(engine != LabEngine.MINI || android.os.Build.VERSION.SDK_INT >= 34) {
+            "11miniはAndroid 14以上に対応"
+        }
+        val executable = LabEngines.path(context, engine)
+        check(executable.canExecute()) { "選択した将棋解析エンジンがAPKにありません" }
+        val options = listOf("setoption name MultiPV value $wanted",
+            commands.threadsOption, commands.hashOption) + LabEngines.extraOptions(context, engine)
+        if (session?.let { !it.process.isAlive || it.options != options || it.engine != engine } == true) close()
+        session?.let { return it }
+        val active = run {
+            val process = ProcessBuilder(executable.absolutePath)
+                .directory(LabEngines.workingDirectory(context, engine)).redirectErrorStream(true).start()
+            Session(process, BufferedReader(InputStreamReader(process.inputStream)),
+                BufferedWriter(OutputStreamWriter(process.outputStream)),
+                Executors.newSingleThreadExecutor { runnable ->
+                    Thread(runnable, "shogi-usi-reader").apply { isDaemon = true }
+                }, options, engine).also { session = it }
+        }
+        try {
+            active.initialize()
+            return active
+        } catch (error: Exception) {
+            close()
+            throw error
+        }
+    }
+
+    // Book lookup is independent of the process and must not wait for a cold start.
+    @Synchronized
     private fun search(engine: LabEngine, sfen: String, position: ShogiPosition, count: Int, millis: Int,
                        onProgress: ((List<Candidate>) -> Unit)?, legalMoves: List<ShogiMove>,
                        bookMs: Long, isCurrent: () -> Boolean, onFinalKind: (LabStage) -> Unit, runId: Long?,
@@ -87,56 +154,17 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
         if (!isCurrent()) throw CancellationException()
         val commands = UsiSearchCommands(count, millis,
             OverlaySettings.threads(context), OverlaySettings.hashMb(context))
-        check(engine != LabEngine.MINI || android.os.Build.VERSION.SDK_INT >= 34) {
-            "11miniはAndroid 14以上に対応"
-        }
-        val executable = LabEngines.path(context, engine)
-        check(executable.canExecute()) { "選択した将棋解析エンジンがAPKにありません" }
         val wanted = minOf(commands.candidateCount, legalMoves.size)
-        val options = listOf("setoption name MultiPV value $wanted",
-            commands.threadsOption, commands.hashOption) + LabEngines.extraOptions(context, engine)
-        if (session?.let { !it.process.isAlive || it.options != options || it.engine != engine } == true) close()
-        val fresh = session == null
-        val active = session ?: run {
-            val process = ProcessBuilder(executable.absolutePath)
-                .directory(LabEngines.workingDirectory(context, engine)).redirectErrorStream(true).start()
-            Session(process, BufferedReader(InputStreamReader(process.inputStream)),
-                BufferedWriter(OutputStreamWriter(process.outputStream)),
-                Executors.newSingleThreadExecutor { runnable ->
-                    Thread(runnable, "shogi-usi-reader").apply { isDaemon = true }
-                }, options, engine).also { session = it }
-        }
+        val previous = session
+        val active = readySession(engine, commands, wanted)
+        val fresh = active !== previous
         val reader = active.reader
         val writer = active.writer
         val executor = active.executor
-        fun send(command: String) = synchronized(writer) {
-            writer.write(command)
-            writer.newLine()
-            writer.flush()
-        }
-        fun awaitLine(expected: String, timeoutMs: Long) {
-            val task = executor.submit {
-                while (true) {
-                    val line = reader.readLine() ?: error("エンジンが終了しました: $expected")
-                    if (line.trim() == expected) return@submit
-                }
-            }
-            task.get(timeoutMs, TimeUnit.MILLISECONDS)
-        }
         try {
-            if (fresh) {
-                send("usi")
-                awaitLine("usiok", 4500)
-                options.forEach { send(it) }
-                send("setoption name USI_OwnBook value false")
-                send("setoption name BookFile value no_book")
-                send("isready")
-                awaitLine("readyok", 7000)
-                send("usinewgame")
-            }
             if (!isCurrent()) throw CancellationException()
             val bootMs = if (fresh) SystemClock.elapsedRealtime() - started else 0L
-            send("position sfen $sfen")
+            active.send("position sfen $sfen")
             val searchStart = SystemClock.elapsedRealtime()
             data class SearchResult(val depth: Int?, val pv: List<UsiPrincipalVariation>,
                                     val best: String?, val firstPreviewMs: Long?)
@@ -178,11 +206,11 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
             }
             // Both engines receive the exact same externally enforced search window.
             val finished = AtomicBoolean(false)
-            send("go infinite")
+            active.send("go infinite")
             val stop = stopTimer.schedule({
                 synchronized(writer) {
                     if (!finished.get()) {
-                        try { send("stop") } catch (_: Exception) { active.process.destroy() }
+                        try { active.send("stop") } catch (_: Exception) { active.process.destroy() }
                     }
                 }
             }, commands.thinkMillis.toLong(), TimeUnit.MILLISECONDS)
