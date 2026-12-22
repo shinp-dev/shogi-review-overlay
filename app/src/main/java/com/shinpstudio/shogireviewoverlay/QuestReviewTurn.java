@@ -1,0 +1,184 @@
+package com.shinpstudio.shogireviewoverlay;
+
+import java.util.function.Consumer;
+
+/**
+ * One explicit press, confined to the main looper. The worker only posts events.
+ * A turn is never reused. No transition from observation can request another gesture.
+ */
+final class QuestReviewTurn {
+    interface Timer {
+        long now();
+        void post(Runnable task, long delayMs);
+        void remove(Runnable task);
+    }
+
+    enum End { ANALYZED, CONFIRMED, CANCELLED, SCAN_TIMEOUT, INPUT_FAILED, UNCONFIRMED }
+    private enum Phase { SCAN, PRECHECK, GESTURE, WAIT, SNAPSHOT, VERIFY, DONE }
+
+    private static final long POLL_MS = 360;
+    private static final long SNAPSHOT_MS = 850;
+    private final Timer timer;
+    private final boolean oneMove;
+    private final Consumer<End> onEnd;
+    private Phase phase = Phase.SCAN;
+    private long deadline;
+    private long settleMs;
+    private Consumer<Sample> requestSnapshot;
+    private int sequence;
+    private long snapshotDeadline;
+    private final Runnable expire = this::expire;
+    private final Runnable poll = this::poll;
+    private final Runnable missing = () -> sampled(sequence, null, 0);
+    private Stability evidence;
+
+    QuestReviewTurn(Timer timer, boolean oneMove, Consumer<End> onEnd) {
+        this.timer = timer;
+        this.oneMove = oneMove;
+        this.onEnd = onEnd;
+        // The frame timeout stops when the bitmap is copied. Bound the whole worker too.
+        limit(oneMove ? 10_000 : 40_000);
+    }
+
+    private void limit(long ms) {
+        timer.remove(expire);
+        deadline = timer.now() + ms;
+        timer.post(expire, ms);
+    }
+
+    private void expire() {
+        if (phase == Phase.SCAN) finish(End.SCAN_TIMEOUT);
+        else if (phase == Phase.PRECHECK || phase == Phase.GESTURE) finish(End.INPUT_FAILED);
+        else finish(End.UNCONFIRMED);
+    }
+
+    // Handler timers can run late. Check elapsed time also at each async boundary.
+    private boolean in(Phase expected) {
+        if (phase != expected) return false;
+        if (timer.now() < deadline) return true;
+        expire();
+        return false;
+    }
+
+    private void finish(End result) {
+        if (phase == Phase.DONE) return;
+        phase = Phase.DONE;
+        timer.remove(expire);
+        timer.remove(poll);
+        timer.remove(missing);
+        requestSnapshot = null;
+        onEnd.accept(result);
+    }
+
+    void cancel() { finish(End.CANCELLED); }
+
+    void analysisFinished() {
+        if (in(Phase.SCAN)) finish(End.ANALYZED);
+    }
+
+    boolean beginInput(String before, boolean promotion, Consumer<Sample> snapshot) {
+        if (!oneMove || !in(Phase.SCAN)) return false;
+        phase = Phase.PRECHECK;
+        evidence = new Stability(before);
+        requestSnapshot = snapshot;
+        settleMs = promotion ? 12_000 : 4_500;
+        limit(2_000);
+        return true;
+    }
+
+    boolean claimGesture() {
+        if (!in(Phase.PRECHECK)) return false;
+        phase = Phase.GESTURE;
+        return true;
+    }
+
+    void inputCompleted(boolean dispatched) {
+        if (!dispatched && (phase == Phase.PRECHECK || phase == Phase.GESTURE)) {
+            finish(End.INPUT_FAILED);
+        } else if (dispatched && in(Phase.GESTURE)) {
+            limit(settleMs);
+            again();
+        }
+    }
+
+    private void again() {
+        phase = Phase.WAIT;
+        timer.post(poll, POLL_MS);
+    }
+
+    private void poll() {
+        if (!in(Phase.WAIT)) return;
+        phase = Phase.SNAPSHOT;
+        ++sequence;
+        snapshotDeadline = timer.now() + SNAPSHOT_MS;
+        // Arm before requesting the screenshot: failure can be synchronous or silent.
+        timer.post(missing, SNAPSHOT_MS);
+        requestSnapshot.accept(new Sample(sequence));
+    }
+
+    // Read-only port for the verifier. No gesture, analysis or new input APIs.
+    final class Sample {
+        final int id;
+        private Sample(int id) { this.id = id; }
+        boolean awaiting() { return QuestReviewTurn.this.awaiting(id); }
+        boolean sampled(String stamp, long token) { return QuestReviewTurn.this.sampled(id, stamp, token); }
+        void verified(boolean matches) { QuestReviewTurn.this.verified(id, matches); }
+        void cancel() { if (id == sequence) QuestReviewTurn.this.cancel(); }
+    }
+
+    private boolean awaiting(int id) {
+        return id == sequence && in(Phase.SNAPSHOT);
+    }
+
+    // Returns true exactly when ownership of the bitmap passes to verification.
+    private boolean sampled(int id, String stamp, long token) {
+        if (!awaiting(id)) return false;
+        timer.remove(missing);
+        if (timer.now() >= snapshotDeadline || stamp == null) {
+            evidence.reject();
+        } else if (evidence.observe(stamp, timer.now(), token)) {
+            phase = Phase.VERIFY;
+            return true;
+        }
+        again();
+        return false;
+    }
+
+    private void verified(int id, boolean matches) {
+        if (id != sequence || !in(Phase.VERIFY)) return;
+        if (matches) finish(End.CONFIRMED);
+        else {
+            evidence.reject();
+            again();
+        }
+    }
+
+    /** Two distinct, ordered screenshots of the changed window, at least 300 ms apart. */
+    static final class Stability {
+        private final String before;
+        private String prior;
+        private long firstAt;
+        private long lastAt = Long.MIN_VALUE;
+        private long lastToken = Long.MIN_VALUE;
+
+        Stability(String before) { this.before = before; }
+
+        void reject() { prior = null; }
+
+        boolean observe(String stamp, long at, long token) {
+            if (at <= lastAt || token <= lastToken) return false;
+            lastAt = at;
+            lastToken = token;
+            if (stamp == null || stamp.equals(before)) {
+                reject();
+                return false;
+            }
+            if (!stamp.equals(prior)) {
+                prior = stamp;
+                firstAt = at;
+                return false;
+            }
+            return at - firstAt >= 300;
+        }
+    }
+}

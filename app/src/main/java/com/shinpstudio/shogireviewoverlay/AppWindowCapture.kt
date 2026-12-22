@@ -1,5 +1,6 @@
 package com.shinpstudio.shogireviewoverlay
 
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -85,13 +86,32 @@ internal class AppWindowCapture(
         onAvailabilityChanged(next)
     }
 
+    // A retained image (and even the old reader's queue) may predate the press.
+    // Keep the same MediaProjection and VirtualDisplay. Only the new surface can
+    // supply the requested image, including when a static position is redrawn.
+    fun requestFreshFrame() {
+        check(availability == Availability.READY)
+        val replacement = createReader(surfaceSize)
+        try {
+            display.surface = replacement.surface
+        } catch (error: Exception) {
+            replacement.close()
+            throw error
+        }
+        val previous = reader
+        reader = replacement
+        releaseFrame()
+        previous.close()
+    }
+
     private fun createReader(size: Size): ImageReader =
         ImageReader.newInstance(size.width, size.height, PixelFormat.RGBA_8888, 3).apply {
             // One image can be retained for a static review board. Two more slots
             // let acquireLatestImage discard older buffers.
             setOnImageAvailableListener({ source ->
                 if (source !== reader) return@setOnImageAvailableListener
-                val frame = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+                val frame = try { source.acquireLatestImage() } catch (_: IllegalStateException) { null }
+                    ?: return@setOnImageAvailableListener
                 if (availability != Availability.READY) {
                     frame.close()
                     return@setOnImageAvailableListener
@@ -111,4 +131,15 @@ internal class AppWindowCapture(
         releaseFrame()
         reader.close()
     }
+}
+
+internal fun imageBitmap(image: Image): Bitmap {
+    val p = image.planes[0]
+    val raw = Bitmap.createBitmap(p.rowStride / p.pixelStride, image.height, Bitmap.Config.ARGB_8888)
+    try {
+        raw.copyPixelsFromBuffer(p.buffer.duplicate())
+        val result = Bitmap.createBitmap(raw, 0, 0, image.width, image.height)
+        if (result !== raw) raw.recycle()
+        return result
+    } catch (e: Exception) { raw.recycle(); throw e }
 }

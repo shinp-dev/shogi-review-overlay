@@ -74,31 +74,65 @@ class QuestReviewInputService : AccessibilityService() {
         if (bounds.left != 0 || bounds.top != 0 || bounds.width() <= 0 || bounds.height() <= bounds.width()) return null
         return Witness(window.id, bounds)
     }
+
+    private fun stillFocused(ticket: Ticket): Boolean = Build.VERSION.SDK_INT >= 34 &&
+        service === this && ticket.owner === this &&
+        runCatching { reviewWindow() == ticket.window }.getOrDefault(false)
+
+    /** One delivery per request, including synchronous errors and buffer-copy failures. */
     internal fun snapshot(ticket: Ticket, result: (Bitmap?, Long) -> Unit) {
-        if (Build.VERSION.SDK_INT < 34 || service !== this || reviewWindow() != ticket.window) {
-            result(null, 0L); return
+        if (Build.VERSION.SDK_INT < 34 || !stillFocused(ticket)) {
+            result(null, 0L)
+            return
         }
-        runCatching {
+        var delivered = false
+        fun deliver(bitmap: Bitmap?, token: Long) {
+            if (delivered) { bitmap?.recycle(); return }
+            delivered = true
+            if (bitmap == null || !stillFocused(ticket) ||
+                bitmap.width != ticket.window.bounds.width() || bitmap.height != ticket.window.bounds.height()) {
+                bitmap?.recycle()
+                result(null, 0L)
+            } else result(bitmap, token)
+        }
+        try {
             takeScreenshotOfWindow(ticket.window.id, mainExecutor, object : TakeScreenshotCallback {
-                override fun onFailure(errorCode: Int) = result(null, 0L)
+                override fun onFailure(errorCode: Int) {
+                    android.util.Log.w("ShogiReviewOneMove", "window capture failed code=$errorCode")
+                    deliver(null, 0L)
+                }
                 override fun onSuccess(screenshot: ScreenshotResult) {
-                    val handle = screenshot.hardwareBuffer
                     val copy = try {
-                        Bitmap.wrapHardwareBuffer(handle, screenshot.colorSpace)?.let { hw ->
-                            try { hw.copy(Bitmap.Config.ARGB_8888, false) } finally { hw.recycle() }
+                        screenshot.hardwareBuffer.use { buffer ->
+                            Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)?.let { hw ->
+                                try { hw.copy(Bitmap.Config.ARGB_8888, false) } finally { hw.recycle() }
+                            }
                         }
-                    } finally { handle.close() }
-                    if (reviewWindow() != ticket.window) { copy?.recycle(); result(null, 0L) }
-                    else result(copy, screenshot.timestamp)
+                    } catch (error: Exception) {
+                        android.util.Log.w("ShogiReviewOneMove", "window copy failed", error)
+                        null
+                    }
+                    deliver(copy, screenshot.timestamp)
                 }
             })
-        }.onFailure { result(null, 0L) }
+        } catch (error: Exception) {
+            android.util.Log.w("ShogiReviewOneMove", "window request failed", error)
+            deliver(null, 0L)
+        }
     }
 
-    internal fun tryMove(ticket: Ticket, position: ShogiPosition, move: ShogiMove, handCrops: List<HandCropBox>, stillCurrent: () -> Boolean, report: (String) -> Unit, complete: (Boolean) -> Unit) {
-        fun fail(reason: String) { report(reason); complete(false) }
-        if (Build.VERSION.SDK_INT < 34 || service !== this || ticket.owner !== this) { complete(false); return }
-        if (SystemClock.elapsedRealtime() - ticket.at !in 0..8000 || !stillCurrent() || reviewWindow() != ticket.window) { fail("検討画面が切り替わりました"); return }
+    internal fun tryMove(
+        ticket: Ticket, position: ShogiPosition, move: ShogiMove, handCrops: List<HandCropBox>,
+        stillCurrent: () -> Boolean, claimGesture: () -> Boolean, report: (String) -> Unit,
+        complete: (Boolean) -> Unit,
+    ) {
+        fun fail(reason: String) {
+            try { if (stillCurrent()) report(reason) } finally { complete(false) }
+        }
+        if (SystemClock.elapsedRealtime() - ticket.at !in 0..8000 || !stillCurrent() || !stillFocused(ticket)) {
+            fail("検討画面が切り替わりました")
+            return
+        }
         val legal = ShogiRules.legalMoves(position)
         if (move !in legal || move.from == move.to) { complete(false); return }
         val source = move.from
@@ -109,40 +143,30 @@ class QuestReviewInputService : AccessibilityService() {
                 ?: run { fail("持ち駒の位置が確定できません"); return }
         } else null
         val screenshotRequested = SystemClock.elapsedRealtime()
-        runCatching {
-            takeScreenshotOfWindow(ticket.window.id, mainExecutor, object : TakeScreenshotCallback {
-                override fun onFailure(errorCode: Int) = fail("入力直前の画面を取得できません（$errorCode）")
-                override fun onSuccess(result: ScreenshotResult) {
-                    val handle = result.hardwareBuffer
-                    val copy = try {
-                        Bitmap.wrapHardwareBuffer(handle, result.colorSpace)?.let { hw ->
-                            try { hw.copy(Bitmap.Config.ARGB_8888, false) } finally { hw.recycle() }
-                        }
-                    } finally { handle.close() } ?: run { complete(false); return }
-                    val same = try {
-                        copy.width == ticket.window.bounds.width() &&
-                        copy.height == ticket.window.bounds.height() &&
-                        fingerprint(copy, ticket.regions) == ticket.stamp
-                    } finally { copy.recycle() }
-                    if (!same) { fail("解析時と入力直前の盤面が一致しません"); return }; if (service !== this@QuestReviewInputService || !stillCurrent() ||
-                        SystemClock.elapsedRealtime() - screenshotRequested !in 0..420 ||
-                        reviewWindow() != ticket.window) { complete(false); return }
-                    fun squareCenter(square: Int): Pair<Float,Float> =
-                        (ticket.board.left + (square % 9 + .5f) * ticket.board.width() / 9) to
-                            (ticket.board.top + (square / 9 + .5f) * ticket.board.height() / 9)
-                    fun tap(point: Pair<Float,Float>, start: Long): GestureDescription.StrokeDescription {
-                        return GestureDescription.StrokeDescription(Path().apply { moveTo(point.first, point.second) }, start, 38)
-                    }
-                    val sourcePoint = if (source != null) squareCenter(source) else
-                        requireNotNull(drop).let { (it.left + it.right) / 2f to (it.top + it.bottom) / 2f }
-                    // Input is one atomic gesture request, with no retries or background follow-up.
-                    val started = dispatchGesture(GestureDescription.Builder().addStroke(tap(sourcePoint, 0))
-                        .addStroke(tap(squareCenter(move.to), 105)).build(), object : GestureResultCallback() {
-                        override fun onCompleted(gestureDescription: GestureDescription?) = complete(true)
-                        override fun onCancelled(gestureDescription: GestureDescription?) = complete(false)
-                    }, null); if (!started) fail("端末が入力を受け付けませんでした")
-                }
-            })
-        }.onFailure { complete(false) }
+        snapshot(ticket) { copy, _ ->
+            if (copy == null) { fail("入力直前の画面を取得できません"); return@snapshot }
+            // Never relax the pre-gesture check. No retries of the input itself.
+            val same = try {
+                stillCurrent() && fingerprint(copy, ticket.regions) == ticket.stamp
+            } catch (_: Exception) { false } finally { copy.recycle() }
+            if (!same) { fail("解析時と入力直前の盤面が一致しません"); return@snapshot }
+            if (!stillFocused(ticket) || SystemClock.elapsedRealtime() - screenshotRequested !in 0..420 ||
+                !stillCurrent() || !claimGesture()) { complete(false); return@snapshot }
+            fun squareCenter(square: Int): Pair<Float,Float> =
+                (ticket.board.left + (square % 9 + .5f) * ticket.board.width() / 9) to
+                (ticket.board.top + (square / 9 + .5f) * ticket.board.height() / 9)
+            fun tap(point: Pair<Float,Float>, start: Long): GestureDescription.StrokeDescription =
+                GestureDescription.StrokeDescription(Path().apply { moveTo(point.first, point.second) }, start, 38)
+            val sourcePoint = if (source != null) squareCenter(source) else
+                requireNotNull(drop).let { (it.left + it.right) / 2f to (it.top + it.bottom) / 2f }
+            val started = try {
+                dispatchGesture(GestureDescription.Builder().addStroke(tap(sourcePoint, 0))
+                    .addStroke(tap(squareCenter(move.to), 105)).build(), object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) = complete(true)
+                    override fun onCancelled(gestureDescription: GestureDescription?) = complete(false)
+                }, null)
+            } catch (_: Exception) { false }
+            if (!started) fail("端末が入力を受け付けませんでした")
+        }
     }
 }

@@ -103,6 +103,17 @@ class OverlayService : Service() {
         internal fun probeOverlay(boardOnScreen: RectF): ((Int, Int) -> Int)? =
             (running?.overlayView as? CandidateOverlayView)?.probeOverlay(boardOnScreen)
 
+        // Called directly on the main looper. A capture revision can invalidate a
+        // result, but must never suppress a refresh of the current button state.
+        internal fun scanStateChanged() {
+            check(Looper.myLooper() == Looper.getMainLooper())
+            val owner = running ?: return
+            if (!owner.closing) {
+                owner.refreshScanControls()
+                owner.showPendingStatusToast()
+            }
+        }
+
         // Capture callbacks may only update an existing overlay. They must
         // never start a stopped service or recreate a window after Exit.
         fun deliver(intent: Intent, expectedEpoch: Long = epoch, isCurrent: () -> Boolean = { true }) =
@@ -257,10 +268,6 @@ class OverlayService : Service() {
         if (closing) return
         when (intent?.action) {
             ACTION_STATUS -> setStatus(intent.getStringExtra("message") ?: "")
-            ReviewCaptureService.ACTION_SCAN_STATE -> {
-                refreshScanControls()
-                showPendingStatusToast()
-            }
             ACTION_PREPARE_CAPTURE -> {
                 clearLab()
                 capturingFrame = true
@@ -444,7 +451,10 @@ class OverlayService : Service() {
             textSize = 13f
             isChecked = false
             reviewArmed = false
-            setOnCheckedChangeListener { _, checked -> reviewArmed = checked }
+            setOnCheckedChangeListener { _, checked ->
+                reviewArmed = checked
+                if (!checked) ReviewCaptureService.disarm()
+            }
             panel.addView(this, LinearLayout.LayoutParams(-1, -2))
         } else null
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
