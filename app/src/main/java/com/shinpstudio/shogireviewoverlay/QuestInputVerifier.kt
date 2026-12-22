@@ -13,31 +13,52 @@ internal class QuestInputVerifier(
     private val hands: Pair<BoardRect, BoardRect>,
     private val expected: List<ShogiPosition>,
     private val regions: List<Rect>,
-    private val snapshot: ((Bitmap?, Long) -> Unit) -> Unit,
+    private val snapshot: (() -> Boolean, (QuestWindowShot?) -> Unit) -> Unit,
     private val projection: () -> Image?,
     private val current: () -> Boolean,
 ) {
     private val tag = "ShogiReviewOneMove"
 
+    // This cache lives for one gesture on the serial worker. It can only contain
+    // a direct reading of the expected position from the preceding observation.
+    private data class Prepared(val source: QuestReviewTurn.Sample, val position: ShogiPosition)
+    private var prepared: Prepared? = null
+
     fun observe(sample: QuestReviewTurn.Sample) {
         if (!current()) { sample.cancel(); return }
         Log.d(tag, "turn=$generation snapshot=${sample.id}")
-        snapshot receive@{ bitmap, token ->
-            if (!sample.awaiting()) { bitmap?.recycle(); return@receive }
+        snapshot({ sample.awaiting() && current() }) receive@{ shot ->
+            if (!sample.awaiting()) { shot?.bitmap?.recycle(); return@receive }
             if (!current()) {
-                bitmap?.recycle()
+                shot?.bitmap?.recycle()
                 sample.cancel()
                 return@receive
             }
-            val stamp = try { bitmap?.let { QuestCaptureFingerprint.bitmap(it, regions) } }
-                catch (_: Exception) { null }
-            val stable = sample.sampled(stamp, token)
-            Log.d(tag, "turn=$generation reply=${sample.id} valid=${stamp != null} stable=$stable")
-            if (!stable || bitmap == null || stamp == null) {
-                bitmap?.recycle()
-                return@receive
+            val stable = sample.sampled(shot?.stamp, shot?.token ?: 0L)
+            Log.d(tag, "turn=$generation reply=${sample.id} valid=${shot != null} stable=$stable")
+            if (shot == null) return@receive
+            when {
+                stable -> compare(sample, shot.bitmap, shot.stamp)
+                sample.mayPrepare() && !worker.inFlight && worker.usesV8 -> prepare(sample, shot.bitmap)
+                else -> shot.bitmap.recycle()
             }
-            compare(sample, bitmap, stamp)
+        }
+    }
+
+    private fun prepare(sample: QuestReviewTurn.Sample, bitmap: Bitmap) {
+        try {
+            worker.submit<Unit>(bitmap, compute = {
+                prepared = null
+                val position = read(bitmap, preparing = true)
+                if (position != null && expected.any { QuestInputSettlement.expected(position, it) }) {
+                    prepared = Prepared(sample, position)
+                }
+            }) { result ->
+                result.exceptionOrNull()?.let { Log.w(tag, "Early recognition skipped", it) }
+            }
+        } catch (error: Exception) {
+            bitmap.recycle()
+            Log.w(tag, "Early recognition unavailable", error)
         }
     }
 
@@ -50,12 +71,17 @@ internal class QuestInputVerifier(
             return
         }
         try {
-            worker.submit(window, copy, compute = {
+            worker.submit(window, copy, compute = checkImages@{
+                if (!current()) return@checkImages null
+                val prior = prepared
+                prepared = null
+                val reusable = prior?.takeIf { sample.confirms(it.source) && worker.usesV8 }
                 val key = QuestCaptureFingerprint.bitmap(copy, regions)
                 val matches = key != null && QuestInputSettlement.matches(
-                    expected, read(window), key == stamp
-                ) { read(copy) }
-                Log.d(tag, "turn=$generation sourcesEqual=${key == stamp} sameOutcome=$matches")
+                    expected, reusable?.position ?: read(window), key == stamp
+                ) { read(copy, independent = true) }
+                Log.d(tag, "turn=$generation sourcesEqual=${key == stamp} sameOutcome=$matches " +
+                    "prepared_hit=${reusable != null}")
                 if (matches) key else null
             }) { result ->
                 if (!current()) { sample.cancel(); return@submit }
@@ -72,11 +98,13 @@ internal class QuestInputVerifier(
         }
     }
 
-    private fun read(bitmap: Bitmap): ShogiPosition? {
-        if (!current()) return null
+    private fun read(bitmap: Bitmap, preparing: Boolean = false, independent: Boolean = false): ShogiPosition? {
+        if (!current() || (preparing && !worker.usesV8)) return null
         val recognizer = worker.recognizer
-        recognizer.clearCache()
+        recognizer.clearCache(keepExactTiles = !independent)
         val state = recognizer.recognize(bitmap, geometry, expected.first().turn, handFrames = hands)
+        // Repairs can inspect pixels outside the fingerprinted regions. Always redo those.
+        if (preparing && state.gridOrCellRepair) return null
         if ((state.gridOrCellRepair && !state.confirmedKindRepair) || state.offsetX != 0 || state.offsetY != 0)
             return null
         return state.sfen?.let(Sfen::parse)

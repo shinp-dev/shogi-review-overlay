@@ -38,6 +38,22 @@ internal class AppWindowCapture(
     private var reader = createReader(surfaceSize)
     var availability = Availability.WAITING
         private set
+
+    // The spare has never been connected. Its queue cannot contain a pre-press frame.
+    private var spare: ImageReader? = null
+    private val prepareSpare = Runnable {
+        if (availability == Availability.READY && spare == null) {
+            // Optional. If allocation fails, requestFreshFrame will try synchronously.
+            spare = try { createReader(surfaceSize) } catch (_: Exception) { null }
+        }
+    }
+
+    private fun discardSpare() {
+        handler.removeCallbacks(prepareSpare)
+        spare?.close()
+        spare = null
+    }
+
     var latestFrame: Image? = null
         private set
 
@@ -67,6 +83,7 @@ internal class AppWindowCapture(
         // The projection callback supplies dimensions and cannot locate a split-screen task.
         val replaceSurface = next == Availability.READY && screen != surfaceSize
         if (next == availability && !replaceSurface) return
+        discardSpare()
         releaseFrame()
         if (replaceSurface) {
             val replacement = createReader(screen)
@@ -83,6 +100,7 @@ internal class AppWindowCapture(
             surfaceSize = screen
         }
         availability = next
+        if (next == Availability.READY) handler.post(prepareSpare)
         onAvailabilityChanged(next)
     }
 
@@ -91,7 +109,8 @@ internal class AppWindowCapture(
     // supply the requested image, including when a static position is redrawn.
     fun requestFreshFrame() {
         check(availability == Availability.READY)
-        val replacement = createReader(surfaceSize)
+        val replacement = spare ?: createReader(surfaceSize)
+        spare = null
         try {
             display.surface = replacement.surface
         } catch (error: Exception) {
@@ -102,6 +121,8 @@ internal class AppWindowCapture(
         reader = replacement
         releaseFrame()
         previous.close()
+        handler.removeCallbacks(prepareSpare)
+        handler.post(prepareSpare)
     }
 
     private fun createReader(size: Size): ImageReader =
@@ -128,6 +149,7 @@ internal class AppWindowCapture(
     }
 
     override fun close() {
+        discardSpare()
         releaseFrame()
         reader.close()
     }
