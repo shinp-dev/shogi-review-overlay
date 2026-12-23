@@ -32,6 +32,7 @@ import android.widget.Toast
 class MainActivity : Activity() {
     private lateinit var sfenInput: EditText
     private lateinit var status: TextView
+    private lateinit var reviewTiming: TextView
     private var manualGeneration = 0L
 
     private fun dp(amount: Int): Int = (amount * resources.displayMetrics.density).toInt()
@@ -114,6 +115,13 @@ class MainActivity : Activity() {
             }
         }
         dialog.show()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val latest = ReviewCaptureService.lastTiming
+        reviewTiming.text = latest
+        reviewTiming.visibility = if (latest.isBlank()) View.GONE else View.VISIBLE
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -199,6 +207,11 @@ class MainActivity : Activity() {
         content.addView(text(sharingGuide + "将棋クエストではピンクの最終手を自動で追います。手動では次に指す駒の向きの「解析」を押してください。", 13f))
         status = text(prefs.getString("last_auto_status", "未解析") ?: "未解析", 14f)
         content.addView(status)
+        reviewTiming = text("", 13f).apply {
+            visibility = View.GONE
+            setTextIsSelectable(true)
+        }
+        content.addView(reviewTiming)
         button("すべて停止") {
             OverlayService.stopAll(this)
             status.text = "画面共有・枠・解析を停止しました"

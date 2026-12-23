@@ -30,6 +30,9 @@ class ReviewCaptureService : Service() {
         private const val OVERLAY_REDRAW_MS = 100L
         private const val TAG = "ShogiReviewOneMove"
         @Volatile private var running: ReviewCaptureService? = null
+        // Main looper only. Read on returning to settings, even after overlay exit.
+        internal var lastTiming: String = ""
+            private set
         internal fun isScanBusy() = running?.active != null
         internal fun waitingForBoard() = running?.active?.gestureAt != null
 
@@ -88,6 +91,7 @@ class ReviewCaptureService : Service() {
         val turn: Side, val motionOnly: Boolean, val oneMove: Boolean, val owner: ReviewWorker,
     ) {
         val startedAt = SystemClock.elapsedRealtime()
+        val timing = ReviewTiming(startedAt)
         var gestureAt: Long? = null
         val revision = captureRevision
         private val permit = OverlayService.inputPermit()
@@ -142,6 +146,9 @@ class ReviewCaptureService : Service() {
             if (result != QuestReviewTurn.End.ANALYZED) invalidateCaptureLab()
             if (request.owner.inFlight) workers.retire(request.owner)
             val now = SystemClock.elapsedRealtime()
+            if (!request.motionOnly && result != QuestReviewTurn.End.CANCELLED) {
+                lastTiming = request.timing.finish(now, result, request.cycle.snapshotCount())
+            }
             val settleMs = request.gestureAt?.let { now - it }
             Log.i(TAG, "turn=${request.generation} revision=${request.revision} end=$result " +
                 "total_ms=${now - request.startedAt} settle_ms=$settleMs")
@@ -176,22 +183,28 @@ class ReviewCaptureService : Service() {
             snapshot = { valid, callback -> ticket.owner.snapshot(ticket, valid, callback) },
             projection = { appWindow?.latestFrame }, current = current,
         )
-        if (!cycle.beginInput(stamp, suggestion.move.promote || expected.size > 1, verifier::observe)) return
+        val promotion = suggestion.move.promote || expected.size > 1
+        if (!cycle.beginInput(stamp, promotion, verifier::observe)) return
+        val boardMove = !promotion && suggestion.move.from != null
         try {
             ticket.owner.tryMove(ticket, stamp, suggestion, current,
-                cycle::claimGesture, { reason ->
+                {
+                    val claimed = cycle.claimGesture(if (boardMove) verifier.projectionTime() else 0L)
+                    if (claimed) request.timing.next("タップ", SystemClock.elapsedRealtime())
+                    claimed
+                }, { reason ->
                     request.inputError = "1手入力に失敗：$reason"
                     Log.i(TAG, "turn=${request.generation} skip=$reason")
                 }, request.generation) { dispatched, preflightToken ->
                 if (!current()) { cycle.cancel(); return@tryMove }
                 val now = SystemClock.elapsedRealtime()
-                if (dispatched) request.gestureAt = now
+                if (dispatched) {
+                    request.gestureAt = now
+                    request.timing.next("確認", now)
+                }
                 Log.d(TAG, "turn=${request.generation} gesture_completed=$dispatched " +
                     "press_to_gesture_ms=${now - request.startedAt}")
-                val baseline = if (dispatched && suggestion.move.from != null) verifier.projectionTime() else null
-                if (baseline != null && baseline > 0L) {
-                    cycle.inputCompleted(true, preflightToken) { verifier.probe(it, baseline) }
-                } else cycle.inputCompleted(dispatched, preflightToken, null)
+                cycle.inputCompleted(dispatched, preflightToken, verifier::probe)
                 if (dispatched && current()) OverlayService.scanStateChanged()
             }
         } catch (error: Exception) {
@@ -430,7 +443,7 @@ class ReviewCaptureService : Service() {
                 else -> ""
             }
             val query = ReviewAnalysis.Query(request.revision, request.generation, request.turn,
-                request.motionOnly, request.oneMove, geometry, hands, skipReason, lastSquare)
+                request.motionOnly, request.oneMove, geometry, hands, skipReason, lastSquare, request.timing)
             Log.d(TAG, "turn=${request.generation} fresh_frame_received")
             request.owner.submitFrame(frame, compute = { bitmap ->
                 val stamp = input?.let { QuestCaptureFingerprint.bitmap(bitmap, it.regions) }

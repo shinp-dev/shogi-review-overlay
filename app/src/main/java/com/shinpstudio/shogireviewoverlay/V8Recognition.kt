@@ -20,7 +20,9 @@ internal class V8Recognition(
     private val quest = true
     private val boardCropWidth = 160
     private val modelDirectory = "shogi_v8/quest"
-    private fun model(name: String): OrtSession {
+    // Only initialization and registration are shared. Board and tray inference
+    // use disjoint sessions, with one caller per model.
+    @Synchronized private fun model(name: String): OrtSession {
         val bytes = contextAssets.open("$modelDirectory/$name.onnx").use { it.readBytes() }
         return OrtSession.SessionOptions().use { options ->
             options.setIntraOpNumThreads(1)
@@ -29,9 +31,9 @@ internal class V8Recognition(
         }
     }
     private val contextAssets = context.assets
-    private val boardNet: OrtSession
-    private val handNet: OrtSession
-    private val digitNet: OrtSession
+    private val boardNet by lazy { model("board") }
+    private val handNet by lazy { model("hand") }
+    private val digitNet by lazy { model("digit") }
     private val questHandInk by lazy(LazyThreadSafetyMode.NONE) { model("hand-ink") }
     private val questDigit by lazy(LazyThreadSafetyMode.NONE) { model("digit-jitter") }
     private val questBoard by lazy(LazyThreadSafetyMode.NONE) { model("board-stroke-jitter") }
@@ -56,10 +58,7 @@ internal class V8Recognition(
         cascade.reset()
         cascadeFrame = null
     }
-    init {
-        try { boardNet = model("board"); handNet = model("hand"); digitNet = model("digit") }
-        catch (e: Exception) { close(); throw e }
-    }
+    private val frameReader = QuestFrameReader()
 
     private val boardKinds = listOf("K","R","B","G","S","N","L","P","+R","+B","+S","+N","+L","+P")
     private val handKinds = "RBGSNLP"
@@ -428,6 +427,44 @@ internal class V8Recognition(
         }.getOrDefault(original)
     }
 
+    private data class Trays(
+        val strips: List<V8ImageInput.Rgb>, val tensor: FloatArray,
+        val digits: List<List<D>>?, val ink: List<List<D>>?,
+    )
+
+    private fun digits(net: OrtSession, digitTensor: FloatArray): List<List<D>> {
+        val z = execute(net,digitTensor,longArrayOf(2,3,96,640))
+        return List(2) { side ->
+            val detected = decode(z[0],z[1],side,10,640,96)
+            if (!quest) detected else QuestDigitDeduplication.suppress(detected) { d ->
+                QuestDigitDeduplication.Detection(d.k,d.x,d.y,d.w,d.h,d.score)
+            }
+        }
+    }
+
+    private fun readTrays(handPixels: List<V8ImageInput.Rgb>, original: List<Crop>, bc: Crop): Trays {
+        val strips = handPixels.map(V8ImageInput::fitHand)
+        val digitTensor = V8ImageInput.hands(strips,640,96)
+        val newer = if (quest) runCatching { digits(questDigit, digitTensor) }.getOrNull() else null
+        val handInk = if (quest) {
+            runCatching { deduplicateQuestHand(readQuestHandInk(handPixels,original,bc)) }.getOrNull()
+        } else null
+        return Trays(strips, digitTensor, newer, handInk)
+    }
+
+    private fun readPrimary(boardPixels: V8ImageInput.Rgb, w: Int, h: Int, bc: Crop): List<Piece?>? {
+        return if (quest) {
+            val key = Triple(w,h,bc)
+            if (key != cascadeFrame) { resetBoardCache(); cascadeFrame = key }
+            runCatching {
+                val classes = cascade.read(boardPixels,
+                    { image, n -> execute(cascadeStructure,image,longArrayOf(n.toLong(),3,32,32),boardOnly=true)[0] },
+                    { image, n -> execute(cascadeGlyph,image,longArrayOf(n.toLong(),2,32,32),boardOnly=true)[0] })
+                classes.map(::boardPiece)
+            }.getOrElse { resetBoardCache(); null }
+        } else null
+    }
+
     private fun recognizeOnce(frame:Bitmap, geometry:BoardRect, top:BoardRect,bottom:BoardRect,turn:Side):BoardRecognition {
         val start = System.nanoTime()
         var diagnostic: List<Piece?>? = null
@@ -441,36 +478,17 @@ internal class V8Recognition(
 
             val boardPixels = readRegion(frame,bc)
             val boardTensor by lazy(LazyThreadSafetyMode.NONE) { V8ImageInput.board(boardPixels,boardCropWidth) }
-            val primary = if (quest) {
-                val key = Triple(w,h,bc)
-                if (key != cascadeFrame) { resetBoardCache(); cascadeFrame = key }
-                runCatching {
-                    val classes = cascade.read(boardPixels,
-                        { image, n -> execute(cascadeStructure,image,longArrayOf(n.toLong(),3,32,32),boardOnly=true)[0] },
-                        { image, n -> execute(cascadeGlyph,image,longArrayOf(n.toLong(),2,32,32),boardOnly=true)[0] })
-                    classes.map(::boardPiece)
-                }.getOrElse { resetBoardCache(); null }
-            } else null
+            val handPixels = original.map { readRegion(frame,it) }
+            val reading = frameReader.read(
+                { readPrimary(boardPixels, w, h, bc) },
+                { readTrays(handPixels, original, bc) },
+            )
+            val primary = reading.board
             val initial = primary ?: readBoard(boardNet,boardTensor,3)
             diagnostic = initial
-            val handPixels = original.map { readRegion(frame,it) }
-            val strips = handPixels.map(V8ImageInput::fitHand)
-            val digitTensor = V8ImageInput.hands(strips,640,96)
-            fun digits(net: OrtSession): List<List<D>> {
-                val z = execute(net,digitTensor,longArrayOf(2,3,96,640))
-                return List(2) { side ->
-                    val detected = decode(z[0],z[1],side,10,640,96)
-                    if (!quest) detected else QuestDigitDeduplication.suppress(detected) { d ->
-                        QuestDigitDeduplication.Detection(d.k,d.x,d.y,d.w,d.h,d.score)
-                    }
-                }
-            }
-            val newer = if (quest) runCatching { digits(questDigit) }.getOrNull() else null
-            val older by lazy(LazyThreadSafetyMode.NONE) { digits(digitNet) }
+            val (strips, digitTensor, newer, handInk) = reading.hands
+            val older by lazy(LazyThreadSafetyMode.NONE) { digits(digitNet, digitTensor) }
             val firstDigits = newer ?: older
-            val handInk = if (quest) {
-                runCatching { deduplicateQuestHand(readQuestHandInk(handPixels,original,bc)) }.getOrNull()
-            } else null
             if (handInk != null) {
                 val tag = if (primary != null) "・盤面CNN・持ち駒CNN" else "・持ち駒CNN"
                 val conflictingDigits = mutableListOf<List<List<D>>>()
@@ -582,7 +600,11 @@ internal class V8Recognition(
             return BoardRecognition(null,"DNN v8 認識未確定: ${e.message}",diagnostic?.count { it != null } ?: 0,diagnosticBoard=diagnostic)
         }
     }
-    override fun close(){models.asReversed().forEach{it.close()};models.clear()}
+    override fun close() {
+        frameReader.close()
+        models.asReversed().forEach { it.close() }
+        models.clear()
+    }
 }
 
 /** Suppress boxes centered on the same physical piece, even if their labels differ. */

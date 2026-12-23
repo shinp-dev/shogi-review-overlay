@@ -27,6 +27,7 @@ public final class QuestReviewTurn {
     private Phase phase = Phase.START;
     private long deadline;
     private boolean promotion;
+    private long beforeDispatch;
     private Runnable probe;
     private Projection projected;
     private Consumer<Sample> requestSnapshot;
@@ -84,6 +85,8 @@ public final class QuestReviewTurn {
         onEnd.accept(result);
     }
 
+    int snapshotCount() { return sequence; }
+
     void cancel() { finish(End.CANCELLED); }
 
     boolean beginFrame() {
@@ -128,8 +131,13 @@ public final class QuestReviewTurn {
         return true;
     }
 
-    boolean claimGesture() {
+    boolean claimGesture() { return claimGesture(0); }
+
+    // The selected app can redraw before the completion callback. The last
+    // frame before sending the gesture is the only safe lower bound we need.
+    boolean claimGesture(long projectionTime) {
         if (!in(Phase.PRECHECK)) return false;
+        beforeDispatch = projectionTime;
         phase = Phase.GESTURE;
         return true;
     }
@@ -147,7 +155,7 @@ public final class QuestReviewTurn {
             long firstPoll = timer.now() + FIRST_SAMPLE_MS;
             // The normal poll is already armed even if the optional read never replies.
             again();
-            if (promotion || preflightToken <= 0 || read == null) return;
+            if (promotion || beforeDispatch <= 0 || preflightToken <= 0 || read == null) return;
             probe = () -> {
                 probe = null;
                 if (sequence == 0 && in(Phase.WAIT) && timer.now() < firstPoll)
@@ -168,10 +176,13 @@ public final class QuestReviewTurn {
             this.firstPoll = firstPoll;
         }
 
-        boolean offer(String key, long baseline, long frameTime) {
-            if (baseline <= 0 || frameTime <= baseline || key == null || key.equals(evidence.before) ||
-                sequence != 0 || projected != null || !in(Phase.WAIT) || timer.now() >= firstPoll)
-                return false;
+        boolean canRead(long frameTime) {
+            return frameTime > beforeDispatch && sequence == 0 && projected == null &&
+                in(Phase.WAIT) && timer.now() < firstPoll;
+        }
+
+        boolean offer(String key, long frameTime) {
+            if (key == null || key.equals(evidence.before) || !canRead(frameTime)) return false;
             stamp = key;
             projected = this;
             timer.remove(poll);
