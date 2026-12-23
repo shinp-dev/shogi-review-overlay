@@ -17,6 +17,7 @@ public final class QuestReviewTurn {
     private enum Phase { START, FRAME, SCAN, PRECHECK, GESTURE, WAIT, SNAPSHOT, VERIFY, DONE }
 
     private static final long FRAME_MS = 950;
+    private static final long PROBE_MS = 50;
     private static final long FIRST_SAMPLE_MS = 200;
     private static final long STABLE_MS = 300;
     private static final long SNAPSHOT_MS = 850;
@@ -25,7 +26,9 @@ public final class QuestReviewTurn {
     private final Consumer<End> onEnd;
     private Phase phase = Phase.START;
     private long deadline;
-    private long settleMs;
+    private boolean promotion;
+    private Runnable probe;
+    private Projection projected;
     private Consumer<Sample> requestSnapshot;
     private int sequence;
     // Identity of the latest eligible first observation. Never shared between turns.
@@ -73,6 +76,9 @@ public final class QuestReviewTurn {
         timer.remove(expire);
         timer.remove(poll);
         timer.remove(missing);
+        if (probe != null) timer.remove(probe);
+        probe = null;
+        projected = null;
         requestSnapshot = null;
         candidate = null;
         onEnd.accept(result);
@@ -117,7 +123,7 @@ public final class QuestReviewTurn {
         phase = Phase.PRECHECK;
         evidence = new Stability(before);
         requestSnapshot = snapshot;
-        settleMs = promotion ? 12_000 : 4_500;
+        this.promotion = promotion;
         limit(2_000);
         return true;
     }
@@ -129,11 +135,52 @@ public final class QuestReviewTurn {
     }
 
     void inputCompleted(boolean dispatched) {
+        inputCompleted(dispatched, 0, null);
+    }
+
+    void inputCompleted(boolean dispatched, long preflightToken, Consumer<Projection> read) {
         if (!dispatched && (phase == Phase.PRECHECK || phase == Phase.GESTURE)) {
             finish(End.INPUT_FAILED);
         } else if (dispatched && in(Phase.GESTURE)) {
-            limit(settleMs);
+            limit(promotion ? 12_000 : 4_500);
+            if (preflightToken > 0) evidence.lastToken = preflightToken;
+            long firstPoll = timer.now() + FIRST_SAMPLE_MS;
+            // The normal poll is already armed even if the optional read never replies.
             again();
+            if (promotion || preflightToken <= 0 || read == null) return;
+            probe = () -> {
+                probe = null;
+                if (sequence == 0 && in(Phase.WAIT) && timer.now() < firstPoll)
+                    read.accept(new Projection(firstPoll));
+            };
+            timer.post(probe, PROBE_MS);
+        }
+    }
+
+    // A direct, expected reading of the selected application can replace only
+    // the FIRST observation. The two capture clocks are never compared.
+    public final class Projection {
+        private final long observedAt = timer.now();
+        private final long firstPoll;
+        private String stamp;
+
+        private Projection(long firstPoll) {
+            this.firstPoll = firstPoll;
+        }
+
+        boolean offer(String key, long baseline, long frameTime) {
+            if (baseline <= 0 || frameTime <= baseline || key == null || key.equals(evidence.before) ||
+                sequence != 0 || projected != null || !in(Phase.WAIT) || timer.now() >= firstPoll)
+                return false;
+            stamp = key;
+            projected = this;
+            timer.remove(poll);
+            timer.post(poll, Math.max(0, observedAt + STABLE_MS - timer.now()));
+            return true;
+        }
+
+        private boolean confirms(String key, long at, long token) {
+            return token > evidence.lastToken && at - observedAt >= STABLE_MS && stamp.equals(key);
         }
     }
 
@@ -156,6 +203,8 @@ public final class QuestReviewTurn {
     public final class Sample {
         final int id;
         private Sample predecessor;
+        private boolean fromProjection;
+        boolean confirmsProjection() { return fromProjection; }
         private Sample(int id) { this.id = id; }
         boolean awaiting() { return QuestReviewTurn.this.awaiting(id); }
         boolean sampled(String stamp, long token) { return QuestReviewTurn.this.sampled(this, stamp, token); }
@@ -175,9 +224,16 @@ public final class QuestReviewTurn {
         timer.remove(missing);
         Sample prior = candidate;
         candidate = null;
+        Projection early = projected;
+        projected = null;
         long now = timer.now();
         if (now >= snapshotDeadline || stamp == null) {
             evidence.reject();
+        } else if (early != null && early.confirms(stamp, now, token)) {
+            evidence.lastToken = token;
+            sample.fromProjection = true;
+            phase = Phase.VERIFY;
+            return true;
         } else if (evidence.observe(stamp, now, token)) {
             // A duplicate or failed request between the observations loses the fast path.
             sample.predecessor = prior;

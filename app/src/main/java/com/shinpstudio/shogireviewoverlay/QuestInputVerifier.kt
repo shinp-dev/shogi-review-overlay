@@ -24,6 +24,36 @@ internal class QuestInputVerifier(
     private data class Prepared(val source: QuestReviewTurn.Sample, val position: ShogiPosition)
     private var prepared: Prepared? = null
 
+    // Main looper only. The controller accepts at most one early observation.
+    private var projected: ShogiPosition? = null
+
+    fun projectionTime(): Long? = runCatching { projection()?.get()?.timestamp }.getOrNull()
+
+    fun probe(probe: QuestReviewTurn.Projection, baseline: Long) {
+        if (!current() || worker.inFlight || !worker.usesV8) return
+        val frame = projection() ?: return
+        val timestamp = runCatching { frame.get().timestamp }.getOrNull() ?: return
+        if (timestamp <= baseline) return
+        val lease = frame.retain()
+        try {
+            worker.submitFrame(lease, compute = early@{ bitmap ->
+                if (!current()) return@early null
+                val key = QuestCaptureFingerprint.bitmap(bitmap, regions) ?: return@early null
+                val position = readExpected(bitmap) ?: return@early null
+                key to position
+            }) { result ->
+                val (key, position) = result.getOrNull() ?: return@submitFrame
+                if (current() && probe.offer(key, baseline, timestamp)) {
+                    projected = position
+                    Log.d(tag, "turn=$generation projection_prepared")
+                }
+            }
+        } catch (error: Exception) {
+            lease.close()
+            Log.w(tag, "Projection preparation skipped", error)
+        }
+    }
+
     fun observe(sample: QuestReviewTurn.Sample) {
         if (!current()) { sample.cancel(); return }
         Log.d(tag, "turn=$generation snapshot=${sample.id}")
@@ -45,14 +75,16 @@ internal class QuestInputVerifier(
         }
     }
 
+    private fun readExpected(bitmap: Bitmap): ShogiPosition? =
+        read(bitmap, preparing = true)?.takeIf { position ->
+            expected.any { QuestInputSettlement.expected(position, it) }
+        }
+
     private fun prepare(sample: QuestReviewTurn.Sample, bitmap: Bitmap) {
         try {
             worker.submit<Unit>(bitmap, compute = {
                 prepared = null
-                val position = read(bitmap, preparing = true)
-                if (position != null && expected.any { QuestInputSettlement.expected(position, it) }) {
-                    prepared = Prepared(sample, position)
-                }
+                readExpected(bitmap)?.let { prepared = Prepared(sample, it) }
             }) { result ->
                 result.exceptionOrNull()?.let { Log.w(tag, "Early recognition skipped", it) }
             }
@@ -63,6 +95,9 @@ internal class QuestInputVerifier(
     }
 
     private fun compare(sample: QuestReviewTurn.Sample, window: Bitmap, stamp: String) {
+        val hybrid = sample.confirmsProjection()
+        val early = if (hybrid) projected else null
+        projected = null
         val frame = projection()
         if (frame == null) {
             window.recycle()
@@ -77,10 +112,14 @@ internal class QuestInputVerifier(
                 prepared = null
                 val reusable = prior?.takeIf { sample.confirms(it.source) && worker.usesV8 }
                 val key = QuestCaptureFingerprint.bitmap(copy, regions)
-                val matches = key != null && QuestInputSettlement.matches(
+                // The early pair must still match the latest projection exactly.
+                // Only two stable window captures permit a cross-source color difference.
+                val matches = if (hybrid) {
+                    worker.usesV8 && QuestInputSettlement.confirmsProjection(expected, early, stamp, key)
+                } else key != null && QuestInputSettlement.matches(
                     expected, reusable?.position ?: read(window), key == stamp
                 ) { read(copy, independent = true) }
-                Log.d(tag, "turn=$generation sourcesEqual=${key == stamp} sameOutcome=$matches " +
+                Log.d(tag, "turn=$generation hybrid=$hybrid sourcesEqual=${key == stamp} sameOutcome=$matches " +
                     "prepared_hit=${reusable != null}")
                 if (matches) key else null
             }) { result ->

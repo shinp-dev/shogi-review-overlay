@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QuestInputSettlementTest {
+    @Test fun singleWindowConfirmationRequiresExactProjectionAndBothTrays() {
+        val before = Sfen.parse("4k4/9/9/9/4p4/4P4/9/9/4K4 b - 1")
+        val after = ShogiRules.apply(before, MoveParser.fromUsi("5f5e"))
+        fun matches(position: ShogiPosition?, latest: String?) =
+            QuestInputSettlement.confirmsProjection(listOf(after), position, "window", latest)
+        assertTrue(matches(after, "window"))
+        assertFalse(matches(after, "changed"))
+        assertFalse(matches(after, null))
+        assertFalse(matches(null, "window"))
+        assertFalse(matches(before, "window"))
+        assertFalse(matches(after.copy(hands = before.hands), "window"))
+    }
+
     @Test fun motionNeverReopensFromOldOrDuplicateFrames() {
         val g = QuestReviewTurn.Stability("before")
         assertFalse(g.observe("before", 10, 10))

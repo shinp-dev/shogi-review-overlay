@@ -31,6 +31,7 @@ class ReviewCaptureService : Service() {
         private const val TAG = "ShogiReviewOneMove"
         @Volatile private var running: ReviewCaptureService? = null
         internal fun isScanBusy() = running?.active != null
+        internal fun waitingForBoard() = running?.active?.gestureAt != null
 
         internal fun prepareEngine() {
             val service = running ?: return
@@ -181,12 +182,17 @@ class ReviewCaptureService : Service() {
                 cycle::claimGesture, { reason ->
                     request.inputError = "1手入力に失敗：$reason"
                     Log.i(TAG, "turn=${request.generation} skip=$reason")
-                }) { dispatched ->
+                }, request.generation) { dispatched, preflightToken ->
+                if (!current()) { cycle.cancel(); return@tryMove }
                 val now = SystemClock.elapsedRealtime()
                 if (dispatched) request.gestureAt = now
                 Log.d(TAG, "turn=${request.generation} gesture_completed=$dispatched " +
                     "press_to_gesture_ms=${now - request.startedAt}")
-                cycle.inputCompleted(dispatched)
+                val baseline = if (dispatched && suggestion.move.from != null) verifier.projectionTime() else null
+                if (baseline != null && baseline > 0L) {
+                    cycle.inputCompleted(true, preflightToken) { verifier.probe(it, baseline) }
+                } else cycle.inputCompleted(dispatched, preflightToken, null)
+                if (dispatched && current()) OverlayService.scanStateChanged()
             }
         } catch (error: Exception) {
             Log.w(TAG, "Input failed", error)

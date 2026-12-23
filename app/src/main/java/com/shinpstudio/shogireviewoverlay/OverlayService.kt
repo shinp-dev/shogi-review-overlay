@@ -391,8 +391,13 @@ class OverlayService : Service() {
         listOf(analyzeButton to "上向き", analyzeDownButton to "下向き").forEach { (button, direction) ->
             button?.apply {
                 isEnabled = !busy && !calibrating
-                text = if (busy) "解析中" else "解析"
-                contentDescription = "$direction の駒の手番。$statusMessage"
+                text = when {
+                    ReviewCaptureService.waitingForBoard() -> "確認中"
+                    busy -> "解析中"
+                    else -> "解析"
+                }
+                contentDescription = "$direction の駒の手番。" +
+                    if (ReviewCaptureService.waitingForBoard()) "盤面を確認しています" else statusMessage
             }
         }
         adjustButton?.isEnabled = !busy
@@ -504,9 +509,19 @@ class OverlayService : Service() {
             }
         }
         fun analyze(turn: Side) {
+            val oneMove = armReview != null && reviewInput.isChecked()
             if (calibrating) setStatus("先に枠調整を完了してください")
             else if (ReviewCaptureService.isScanBusy()) refreshScanControls()
-            else if (ReviewCaptureService.requestScan(turn, oneMove = armReview != null && reviewInput.isChecked())) {
+            else if (ReviewCaptureService.requestScan(turn, oneMove = oneMove)) {
+                if (oneMove && ReviewCaptureService.isScanBusy()) {
+                    // Remove the preceding analysis or manual measurement immediately.
+                    if (values.isNotEmpty() || recognizedPieces.isNotEmpty() ||
+                        handCrops.isNotEmpty() || uncertainSquares.isNotEmpty()) {
+                        handleAction(Intent(ACTION_CLEAR))
+                    }
+                    val pressed = if (turn == Side.WHITE) analyzeDownButton else analyzeButton
+                    pressed?.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                }
                 setStatus("盤面を解析しています")
             }
             else setStatus("設定画面で画面共有を開始してください")

@@ -45,7 +45,7 @@
 
 ### 期限と失敗時の動き
 
-新しい画像の取得は950ms。押下から解析終了までの上限は1手入力ありで10秒、通常解析・実測は40秒。入力前の元画像は従来どおり8秒以内、再撮影から入力まで420ms以内。入力準備とジェスチャー完了待ちは合計2秒。着手確認の上限は完了通知から4.5秒／12秒。1枚の応答待ちは850ms。初回は着手完了の200ms後、以後は前の応答または応答期限から300ms後に再確認する。実際の撮影要求の間隔は別に制限する。端末のメインスレッド自体が停止した間は Android のタイマーもUIも実行できない。復帰後はコールバック処理でも期限を再確認する。
+新しい画像の取得は950ms。押下から解析終了までの上限は1手入力ありで10秒、通常解析・実測は40秒。入力前の元画像は従来どおり8秒以内、再撮影から入力まで420ms以内。入力準備とジェスチャー完了待ちは合計2秒。着手確認の上限は完了通知から4.5秒／12秒。1枚の応答待ちは850ms。通常の確認経路では初回は着手完了の200ms後、以後は前の応答または応答期限から300ms後に再確認する。実際の撮影要求の間隔は別に制限する。端末のメインスレッド自体が停止した間は Android のタイマーもUIも実行できない。復帰後はコールバック処理でも期限を再確認する。
 
 失敗時は成功扱いにせず、結果が不明な着手を再送しない。押し直すと認識キャッシュを消して最新画像を読む。自動観測は元の版で無効だったため手動サービスから未使用の分岐と専用ゲートを除外した。最終手マーカーの読み取りと判明している手番矛盾の拒否は残した。
 
@@ -53,7 +53,7 @@
 
 Androidの[ウィンドウ撮影の判定](https://android.googlesource.com/platform/frameworks/base.git/+/f474c5c3e2d9f45c4360d8fc75ae8d416ed45996/services/accessibility/java/com/android/server/accessibility/AbstractAccessibilityServiceConnection.java#1372)は、同じウィンドウへの要求間隔が[333ms](https://android.googlesource.com/platform/frameworks/base/+/main/core/java/android/accessibilityservice/AccessibilityService.java#792)以下だと拒否する。[QuestScreenshotPacer.java](../app/src/main/java/com/shinpstudio/shogireviewoverlay/QuestScreenshotPacer.java) は入力直前の画像と着手後の確認を通じて撮影要求を340ms以上離す。遅延中に世代、期限、フォーカスが変わった場合は取り直さない。待ち時間は入力直前の420ms、観測ごとの850msの内側に含める。
 
-着手完了から2枚目の撮影要求までを仮想時計で比較した。1枚目の応答時間にはコピーとハッシュ計算を含める。着手前の取得からジェスチャー完了までは143msと仮定。2枚目の取得、最終照合、UI更新は計測外。実機の速度は未測定。
+着手完了から2枚目の撮影要求までを仮想時計で比較した。1枚目の応答時間にはコピーとハッシュ計算を含める。この表は従来の2回のウィンドウ撮影を使い、着手前の取得からジェスチャー完了までは143msと仮定。2枚目の取得、最終照合、UI更新は計測外。実機の速度は未測定。
 
 | 1枚目の応答時間 | [変更前](https://github.com/shinp-dev/shogi-review-overlay/commit/fbd7bd624bae656ae58a08baf22e2362bfe21b9b) | 変更後 | 短縮 |
 |---|---|---|---|
@@ -75,13 +75,22 @@ Androidの[ウィンドウ撮影の判定](https://android.googlesource.com/plat
 - [CaptureLease.java](../app/src/main/java/com/shinpstudio/shogireviewoverlay/CaptureLease.java) で Image と ImageReader の解放順を管理する。解析用と着手確認用の画像はワーカーでコピーし、推論前にワーカー側の保持を解除する。照合中に共有フレームが更新された場合の最終再照合は、UIを戻す瞬間の画像を確認するためメインスレッドで行う。
 - [QuestRgbDigest.java](../app/src/main/java/com/shinpstudio/shogireviewoverlay/QuestRgbDigest.java) は32行ずつ読み、旧方式と同じ順番で全画素のRGBを照合する。合成画像の盤と両駒台の高さを1180、119、128行にしたテストでは、画素取得の呼び出しが1427回から45回に減った。処理時間の短縮率は端末で確認する。
 
+### 1手入力時の表示と待ち時間
+
+「検討中」がオンのとき、押下を受理した時点で前回の表示を消し、端末設定に従って触覚で知らせる。探索途中の候補生成と矢印表示を省き、確定手の入力後も矢印を描かない。ボタンは「解析中」「確認中」「解析」の順で切り替わる。入力を見送った理由や認識エラーは引き続き表示する。オフのときの解析と、独立した「実測」は従来どおり。
+
+- 入力前に、対象ウィンドウを撮影直前と結果受領時に検査する。撮影結果の受領と入力の間に別の処理を予約しない。入力前の画像一致、期限、許可と合法性をすべて確認する。盤上の移動は移動先のタップ開始を105msから76msに変更。各タップは38ms、持ち駒打ちは従来の105ms間隔を使う。
+- 成りの選択がなく、持ち駒を打たない通常手でV8を使うときは、ジェスチャー完了50ms後に共有フレームを調べる。完了時点より新しい画像を補正なしで認識し、変更後の盤と両駒台が期待局面に一致した場合だけ、最初の観測として採用する。200ms後の通常撮影に先読みが間に合わなければ、予定どおり撮影する。
+- 採用した場合も、その観測から300ms以上離して対象ウィンドウを撮影する。入力前より新しい撮影時刻、共有画像とのRGB一致、最終照合時の共有画像の一致を求める。2種類の取得元の時刻は互いに比較しない。エフェクトや撮影失敗で一致しなければ、通常の再確認を続ける。着手を再送する経路はない。
+- 仮想時計で条件がそろうと、完了から最後の撮影要求までが従来の最短540msから350msになる。端末での撮影、照合、描画時間は別途かかる。先読みした後に絵が変わると通常より遅くなることもある。次回の押下は新しい画像から解析し直す。定跡がない場合の探索時間も設定どおり。
+
 ## 検証と実機での観測
 
 追加のJavaテスト10件で、選択の維持と解除、停止中の画像保持、解放競合100回、ランダムな200組の領域での旧方式との一致、駒台1画素の差を検証した。実機ではオン、オフの両方で「枠」から「調整完了」へ進み、選択が変わらないことを確認する。調整中に自分で切り替えた場合は最後に選んだ状態を維持し、「終了」から起動し直した場合はオフになることも確認する。
 
-[状態遷移テスト](../app/src/test/java/com/shinpstudio/shogireviewoverlay/QuestReviewTurnTest.java) は仮想時計で30件を実行し全件通過。Java 21のコンパイラをJava 17のソース・ターゲット設定で使用。ローカルではテストメソッドを検出するための注釈と簡易ランナーを使い、製品の状態管理クラスとテスト本体を直接実行した。連続200回、固定シードの2,000試行、無応答、遅着、失敗、世代取消相当のイベント、例外、期限切れを含む。画面の実タップやネイティブエンジンの実行は含まない。
+[状態遷移テスト](../app/src/test/java/com/shinpstudio/shogireviewoverlay/QuestReviewTurnTest.java) は仮想時計で40件を実行し全件通過。共有フレームの遅着、無応答、撮影時刻の重複、先読み後のエフェクト、キャンセル、成りを含む。Java 21のコンパイラをJava 17のソース・ターゲット設定で使用。ローカルではテストメソッドを検出するための注釈と簡易ランナーを使い、製品の状態管理クラスとテスト本体を直接実行した。連続200回、固定シードの2,000試行、無応答、遅着、失敗、世代取消相当のイベント、例外、期限切れを含む。画面の実タップやネイティブエンジンの実行は含まない。
 
-[盤・持ち駒の照合テスト](../app/src/test/java/com/shinpstudio/shogireviewoverlay/QuestInputSettlementTest.kt) は追加済み。Kotlinを含む全体テスト、APKビルド、Pixel 8aでの動作は未確認。手元ではGradle 9.4.1の取得に失敗し、[元のCI](https://github.com/shinp-dev/shogi-review-overlay/actions/runs/51108434025) と [修正ブランチの初回CI](https://github.com/shinp-dev/shogi-review-overlay/actions/runs/51115165622) は、どちらも両OSで実行ステップが0件だった。
+[盤・持ち駒の照合テスト](../app/src/test/java/com/shinpstudio/shogireviewoverlay/QuestInputSettlementTest.kt) は追加済み。[変更前のmainの再実行](https://github.com/shinp-dev/shogi-review-overlay/actions/runs/51295231906)ではKotlinを含むテストと通常版APKビルドが通過。1手入力の実機確認は個人版（`-PpersonalReview`）または1手テスト版が必要。Pixel 8aでの速度は未測定。手元ではGradle 9.4.1の取得に失敗し、[元のCI](https://github.com/shinp-dev/shogi-review-overlay/actions/runs/51108434025) と [修正ブランチの初回CI](https://github.com/shinp-dev/shogi-review-overlay/actions/runs/51115165622) は、どちらも両OSで実行ステップが0件だった。
 
 同じ turn の press_to_gesture_ms で押下からジェスチャー完了、settle_ms で完了から確認終了、total_ms で全体の経過時間を追える。成功例は end=CONFIRMED に絞り、prepared_hit と定跡ヒットの有無を分けて比較する。失敗率とタイムアウト数も併記する。
 
@@ -98,6 +107,8 @@ adb logcat -v threadtime -s ShogiReviewOneMove ShogiPerf ShogiLabAB
 |---|---|
 | start のみ | 共有先の可視性、フレーム取得、メインスレッド。FRAME_TIMEOUT まで進むか。 |
 | fresh_frame_received | 認識または探索。ShogiPerf と ShogiLabAB の所要時間、SCAN_TIMEOUT の有無。 |
+| dispatch | 確定から送信直前までの decision_to_dispatch_ms、撮影間隔の待ちを含む preflight_wait_ms、画面取得と照合の window_check_ms、移動先タップの指定時刻 destination_ms を区別する。 |
+| projection_prepared | 先読み成立。hybrid=true と verify が続けば新しい共有画像とウィンドウ画像で照合した。 |
 | gesture_completed | 入力結果の通知。成功時だけ次の snapshot に進む。 |
 | snapshot があり同番号の reply がない | 画像取得が無応答、または応答が遅着。次の番号か UNCONFIRMED に進むか。 |
 | stable が false のまま | 取得失敗、着手前の絵、同一時刻、エフェクト継続。 |
