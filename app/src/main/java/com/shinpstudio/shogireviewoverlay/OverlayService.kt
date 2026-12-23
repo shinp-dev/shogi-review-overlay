@@ -30,12 +30,7 @@ import android.view.WindowManager
 
 class OverlayService : Service() {
     companion object {
-        internal val reviewArmGeneration = java.util.concurrent.atomic.AtomicLong()
-        @Volatile internal var reviewArmed = false
-            set(value) {
-                if (field != value) reviewArmGeneration.incrementAndGet()
-                field = value
-            }
+        internal fun inputPermit(): ReviewInputSession.Permit? = running?.reviewInput?.permit()
         const val ACTION_UPDATE = "overlay.UPDATE"
         const val ACTION_REFRESH = "overlay.REFRESH"
         const val ACTION_CALIBRATE = "overlay.CALIBRATE"
@@ -164,6 +159,7 @@ class OverlayService : Service() {
     private var uncertainDx = 0
     private var uncertainDy = 0
     @Volatile private var calibrating = false
+    private val reviewInput = ReviewInputSession()
     private var controls: LinearLayout? = null
     private var adjustButton: Button? = null
     private var resultVisibilityButton: Button? = null
@@ -411,7 +407,6 @@ class OverlayService : Service() {
     private fun clearControls() {
         controls?.let { try { windows.removeView(it) } catch (_: Exception) {} }
         controls = null
-        reviewArmed = false
         adjustButton = null
         resultVisibilityButton = null
         analyzeButton = null
@@ -449,10 +444,11 @@ class OverlayService : Service() {
             text = "\u691c\u8a0e\u4e2d\u30fb\u89e3\u6790\u30671\u624b\u5165\u529b"
             setTextColor(Color.WHITE)
             textSize = 13f
-            isChecked = false
-            reviewArmed = false
+            // Bind before listening. Recreating the panel does not arm a new gesture.
+            isChecked = reviewInput.isChecked()
             setOnCheckedChangeListener { _, checked ->
-                reviewArmed = checked
+                if (controls !== panel || closing) return@setOnCheckedChangeListener
+                reviewInput.setChecked(checked)
                 if (checked) ReviewCaptureService.prepareEngine() else ReviewCaptureService.disarm()
             }
             panel.addView(this, LinearLayout.LayoutParams(-1, -2))
@@ -510,7 +506,7 @@ class OverlayService : Service() {
         fun analyze(turn: Side) {
             if (calibrating) setStatus("先に枠調整を完了してください")
             else if (ReviewCaptureService.isScanBusy()) refreshScanControls()
-            else if (ReviewCaptureService.requestScan(turn, oneMove = armReview?.isChecked == true)) {
+            else if (ReviewCaptureService.requestScan(turn, oneMove = armReview != null && reviewInput.isChecked())) {
                 setStatus("盤面を解析しています")
             }
             else setStatus("設定画面で画面共有を開始してください")
@@ -587,6 +583,7 @@ class OverlayService : Service() {
     private fun closeSession() {
         if (closing) return
         closing = true
+        reviewInput.close()
         clearControls()
         clearView()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -702,6 +699,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         closing = true
+        reviewInput.close()
         clearLab()
         if (running === this) running = null
         clearControls()

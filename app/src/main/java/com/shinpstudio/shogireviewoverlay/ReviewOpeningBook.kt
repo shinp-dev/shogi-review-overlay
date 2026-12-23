@@ -73,14 +73,28 @@ internal object ReviewOpeningBook {
         else move
     }
 
-    fun lookup(context: Context, position: ShogiPosition, count: Int,
-               legalMoves: List<ShogiMove>): List<Candidate> {
-        if (legalMoves.isEmpty()) return emptyList()
-        return try {
-            val file = databaseFile(context) ?: return emptyList()
-            val legal = legalMoves.associateBy { it.usi() }
-            val result = mutableListOf<Candidate>()
-            SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+    /** One read-only connection per review engine. Cursors and results are always per query. */
+    class Reader(private val context: Context) : java.io.Closeable {
+        private var connection: SQLiteDatabase? = null
+
+        @Synchronized
+        override fun close() {
+            val old = connection
+            connection = null
+            old?.close()
+        }
+
+        @Synchronized
+        fun lookup(position: ShogiPosition, count: Int, legalMoves: List<ShogiMove>): List<Candidate> {
+            if (legalMoves.isEmpty()) return emptyList()
+            return try {
+                val db = connection ?: run {
+                    val file = databaseFile(context) ?: return emptyList()
+                    SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+                        .also { connection = it }
+                }
+                val legal = legalMoves.associateBy { it.usi() }
+                val result = mutableListOf<Candidate>()
                 val sfen = ReviewStateTracker.format(position)
                 for (flipped in listOf(false, true)) {
                     val lookupKey = if (flipped) flippedKey(sfen) else key(sfen)
@@ -100,11 +114,17 @@ internal object ReviewOpeningBook {
                     }
                     if (result.isNotEmpty()) break
                 }
+                result
+            } catch (e: Exception) {
+                runCatching { close() }
+                Log.w("ShogiBook", "Book lookup failed; using search", e)
+                emptyList()
             }
-            result
-        } catch (e: Exception) {
-            Log.w("ShogiBook", "Book lookup failed; using search", e)
-            emptyList()
         }
     }
+
+    // Standalone/manual analysis has no worker lifetime.
+    fun lookup(context: Context, position: ShogiPosition, count: Int,
+               legalMoves: List<ShogiMove>): List<Candidate> =
+        Reader(context).use { it.lookup(position, count, legalMoves) }
 }

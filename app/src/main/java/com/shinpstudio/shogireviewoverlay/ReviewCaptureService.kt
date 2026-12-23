@@ -3,7 +3,6 @@ package com.shinpstudio.shogireviewoverlay
 import android.app.*
 import android.content.*
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -35,7 +34,7 @@ class ReviewCaptureService : Service() {
 
         internal fun prepareEngine() {
             val service = running ?: return
-            if (OverlayService.reviewArmed && !service.stopped && service.active == null &&
+            if (OverlayService.inputPermit() != null && !service.stopped && service.active == null &&
                 service.appWindow?.availability == AppWindowCapture.Availability.READY) {
                 service.workers.acquire()?.warmUp()
             }
@@ -54,7 +53,7 @@ class ReviewCaptureService : Service() {
         }
     }
 
-    private lateinit var reader: ImageReader
+    private lateinit var reader: CaptureLease<ImageReader>
     private var appWindow: AppWindowCapture? = null
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -90,15 +89,15 @@ class ReviewCaptureService : Service() {
         val startedAt = SystemClock.elapsedRealtime()
         var gestureAt: Long? = null
         val revision = captureRevision
-        val armGeneration = OverlayService.reviewArmGeneration.get()
+        private val permit = OverlayService.inputPermit()
         val generation = OverlayService.labGenerations.next()
         val cycle: QuestReviewTurn = QuestReviewTurn(timer, oneMove) { result -> finishTurn(this, result) }
         var overlayHidden = false
         var inputError: String? = null
         val start = Runnable { attachCapture(this) }
         fun current() = valid(revision) && OverlayService.labGenerations.isCurrent(generation) &&
-            !OverlayService.isCalibrating() && (!oneMove || (OverlayService.reviewArmed &&
-            OverlayService.reviewArmGeneration.get() == armGeneration))
+            !OverlayService.isCalibrating() && (!oneMove ||
+            (permit != null && OverlayService.inputPermit() === permit))
     }
 
     private fun startScan(turn: Side, motionOnly: Boolean, oneMove: Boolean) {
@@ -273,7 +272,8 @@ class ReviewCaptureService : Service() {
                 }
                 saveStatus(appCaptureStatus(AppWindowCapture.Availability.WAITING))
             } else {
-                reader = ImageReader.newInstance(size.width, size.height, PixelFormat.RGBA_8888, 2)
+                reader = CaptureLease.own(ImageReader.newInstance(size.width, size.height, PixelFormat.RGBA_8888, 3))
+                workers.acquire()?.prepareRecognition()
                 saveStatus(readyStatus())
             }
         } catch (exception: Exception) {
@@ -317,7 +317,10 @@ class ReviewCaptureService : Service() {
         captureRevision++
         active?.cycle?.cancel()
         invalidateCaptureLab()
-        if (availability == AppWindowCapture.Availability.READY) prepareEngine()
+        if (availability == AppWindowCapture.Availability.READY) {
+            workers.acquire()?.prepareRecognition()
+            prepareEngine()
+        }
         val message = appCaptureStatus(availability)
         OverlaySettings.preferences(this).edit().putString("last_auto_status", message).apply()
         sendOverlay(Intent(this, OverlayService::class.java).apply {
@@ -374,9 +377,10 @@ class ReviewCaptureService : Service() {
             if (shared != null) {
                 shared.requestFreshFrame()
             } else {
-                reader.acquireLatestImage()?.close()
-                reader.setOnImageAvailableListener({ grabFrame(request) }, main)
-                checkNotNull(virtualDisplay).surface = reader.surface
+                val displayReader = reader.get()
+                displayReader.acquireLatestImage()?.close()
+                displayReader.setOnImageAvailableListener({ grabFrame(request) }, main)
+                checkNotNull(virtualDisplay).surface = displayReader.surface
             }
         } catch (error: Exception) {
             request.cycle.cancel()
@@ -388,7 +392,7 @@ class ReviewCaptureService : Service() {
         main.removeCallbacks(request.start)
         if (!request.overlayHidden) return
         request.overlayHidden = false
-        runCatching { reader.setOnImageAvailableListener(null, null) }
+        runCatching { reader.get().setOnImageAvailableListener(null, null) }
         runCatching { virtualDisplay?.surface = null }
         finishOverlayCapture()
     }
@@ -397,21 +401,21 @@ class ReviewCaptureService : Service() {
         if (active !== request || !request.cycle.awaitingFrame()) return
         if (!request.current()) { request.cycle.cancel(); return }
         val shared = appWindow
-        val image = (if (shared != null) shared.latestFrame
-            else try { reader.acquireLatestImage() } catch (_: Exception) { null }) ?: return
+        val frame = (if (shared != null) shared.latestFrame?.retain()
+            else try { reader.get().acquireLatestImage()?.let { reader.child(it) } }
+            catch (_: Exception) { null }) ?: return
         if (!request.cycle.acceptFrame()) {
-            if (shared == null) image.close()
+            frame.close()
             return
         }
-        var owned: Bitmap? = null
+        var submitted = false
         try {
+            val image = frame.get()
             val geometry = OverlayService.captureBoard(image.width, image.height)
                 ?: error("盤面枠の表示を待っています")
             val hands = OverlayService.captureHands(image.width, image.height)
-            val bitmap = imageBitmap(image)
-            owned = bitmap
             val input = if (request.oneMove && shared != null)
-                QuestReviewInputService.begin(bitmap, geometry, hands) else null
+                QuestReviewInputService.begin(image.width, image.height, geometry, hands) else null
             val lastSquare = if (input != null) probeBoard(image, geometry)?.square else null
             val skipReason = when {
                 !QuestReviewInputService.connected() -> "ユーザー補助「将棋レビュー：検討盤に1手」がオフです"
@@ -422,7 +426,7 @@ class ReviewCaptureService : Service() {
             val query = ReviewAnalysis.Query(request.revision, request.generation, request.turn,
                 request.motionOnly, request.oneMove, geometry, hands, skipReason, lastSquare)
             Log.d(TAG, "turn=${request.generation} fresh_frame_received")
-            request.owner.submit(bitmap, compute = {
+            request.owner.submitFrame(frame, compute = { bitmap ->
                 val stamp = input?.let { QuestCaptureFingerprint.bitmap(bitmap, it.regions) }
                 val suggestion = request.owner.analysis.analyze(bitmap, query, request::current,
                     publish = { intent, presentation ->
@@ -433,8 +437,8 @@ class ReviewCaptureService : Service() {
                     onSkip = { reason -> main.post { if (request.current()) reportInput(reason) } })
                 suggestion to stamp
             }) { result ->
-                if (active !== request) return@submit
-                if (!request.current()) { request.cycle.cancel(); return@submit }
+                if (active !== request) return@submitFrame
+                if (!request.current()) { request.cycle.cancel(); return@submitFrame }
                 request.cycle.analysisReady {
                     try {
                         val (suggestion, stamp) = result.getOrThrow()
@@ -448,13 +452,12 @@ class ReviewCaptureService : Service() {
                     }
                 }
             }
-            owned = null
+            submitted = true
         } catch (error: Exception) {
             request.cycle.cancel()
             saveStatus("画面の読み取りに失敗: " + error.message)
         } finally {
-            owned?.recycle()
-            if (shared == null) image.close()
+            if (!submitted) frame.close()
             endCapture(request)
         }
     }

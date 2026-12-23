@@ -2,6 +2,7 @@ package com.shinpstudio.shogireviewoverlay
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.Image
 import android.os.Handler
 import java.util.concurrent.Executors
 
@@ -14,6 +15,20 @@ internal class ReviewWorker(private val context: Context, private val main: Hand
     val analysis by lazy { ReviewAnalysis(context, recognizer, usi.value) }
     @Volatile private var retired = false
     private var warmRequested = false
+    private var recognitionRequested = false
+
+    // Use the same serial executor as recognition and teardown. No scan or gesture
+    // is scheduled by preparation. A failed lazy model can retry on first use.
+    fun prepareRecognition() {
+        if (recognitionRequested || retired) return
+        recognitionRequested = true
+        executor.execute {
+            if (!retired) {
+                try { recognizer.prepare() }
+                catch (error: Exception) { android.util.Log.w("ShogiPerf", "Model preparation skipped", error) }
+            }
+        }
+    }
 
     // One optional handshake per worker. Recognition and book hits do not wait
     // for it. UsiEngine serializes process access including retirement.
@@ -33,6 +48,16 @@ internal class ReviewWorker(private val context: Context, private val main: Hand
     val inFlight get() = pending != 0
     val usesV8 get() = OverlaySettings.useV8(context)
     val terminated get() = executor.isTerminated
+
+    // The caller transfers one lease on acceptance. The reader can be replaced
+    // immediately. Release its image before any expensive model or engine call.
+    fun <T> submitFrame(frame: CaptureLease<Image>, vararg images: Bitmap,
+                        compute: (Bitmap) -> T, done: (Result<T>) -> Unit) {
+        submit(*images, compute = {
+            val bitmap = frame.use { imageBitmap(it.get()) }
+            try { compute(bitmap) } finally { bitmap.recycle() }
+        }, done = done)
+    }
 
     // On acceptance this takes ownership of every bitmap until compute returns.
     fun <T> submit(vararg images: Bitmap, compute: () -> T, done: (Result<T>) -> Unit) {

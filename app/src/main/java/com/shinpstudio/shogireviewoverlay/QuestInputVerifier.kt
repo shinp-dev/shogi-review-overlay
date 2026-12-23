@@ -14,7 +14,7 @@ internal class QuestInputVerifier(
     private val expected: List<ShogiPosition>,
     private val regions: List<Rect>,
     private val snapshot: (() -> Boolean, (QuestWindowShot?) -> Unit) -> Unit,
-    private val projection: () -> Image?,
+    private val projection: () -> CaptureLease<Image>?,
     private val current: () -> Boolean,
 ) {
     private val tag = "ShogiReviewOneMove"
@@ -64,14 +64,14 @@ internal class QuestInputVerifier(
 
     private fun compare(sample: QuestReviewTurn.Sample, window: Bitmap, stamp: String) {
         val frame = projection()
-        val copy = try { frame?.let(::imageBitmap) } catch (_: Exception) { null }
-        if (copy == null) {
+        if (frame == null) {
             window.recycle()
             sample.verified(false)
             return
         }
+        val lease = frame.retain()
         try {
-            worker.submit(window, copy, compute = checkImages@{
+            worker.submitFrame(lease, window, compute = checkImages@{ copy ->
                 if (!current()) return@checkImages null
                 val prior = prepared
                 prepared = null
@@ -84,7 +84,7 @@ internal class QuestInputVerifier(
                     "prepared_hit=${reusable != null}")
                 if (matches) key else null
             }) { result ->
-                if (!current()) { sample.cancel(); return@submit }
+                if (!current()) { sample.cancel(); return@submitFrame }
                 result.exceptionOrNull()?.let { Log.w(tag, "Verification failed", it) }
                 val key = result.getOrNull()
                 val unchanged = key != null && projectionUnchanged(frame, key)
@@ -93,7 +93,7 @@ internal class QuestInputVerifier(
             }
         } catch (error: Exception) {
             window.recycle()
-            copy.recycle()
+            lease.close()
             sample.verified(false)
         }
     }
@@ -112,11 +112,13 @@ internal class QuestInputVerifier(
 
     // The selected app may advance while recognition runs. Compare only within
     // that source here. A retained frame cannot count as a second observation.
-    private fun projectionUnchanged(frame: Image?, stamp: String): Boolean {
+    private fun projectionUnchanged(frame: CaptureLease<Image>, stamp: String): Boolean {
         val latest = projection() ?: return false
         if (latest === frame) return true
         return try {
-            val copy = imageBitmap(latest)
+            // Only the changed-frame fallback must compare against the exact
+            // image current on this looper before enabling the buttons.
+            val copy = imageBitmap(latest.get())
             try { QuestCaptureFingerprint.bitmap(copy, regions) == stamp }
             finally { copy.recycle() }
         } catch (_: Exception) { false }
