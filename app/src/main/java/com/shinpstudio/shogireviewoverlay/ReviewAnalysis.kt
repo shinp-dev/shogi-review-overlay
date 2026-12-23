@@ -29,6 +29,7 @@ internal class ReviewAnalysis(
         val revision: Long, val generation: Long, val turn: Side, val motionOnly: Boolean,
         val oneMove: Boolean, val geometry: BoardRect, val hands: Pair<BoardRect, BoardRect>?,
         val skipReason: String, val lastSquare: Int?, val timing: ReviewTiming,
+        val ready: ReviewForecast.Ready?,
     )
 
     fun analyze(
@@ -60,7 +61,7 @@ internal class ReviewAnalysis(
         // a gesture (including an unconfirmed or user-selected promotion).
         recognizer.clearCache()
         if (oneMove) this.lastState = null
-        val count = OverlaySettings.count(context)
+        val count = if (oneMove) 1 else OverlaySettings.count(context)
         val millis = LabEngines.thinkMillis(context)
         fun show(values: List<Candidate>, stage: LabStage, run: LabRun) {
             if (!current()) return
@@ -162,7 +163,13 @@ internal class ReviewAnalysis(
             millis, minOf(count, legalMoves.size))
         try {
             var finalStage = LabStage.FINAL
-            val values = engine.analyze(
+            // Always recognize and validate the new image first. A prediction
+            // supplies only the candidate, never locations, permissions or a move event.
+            val hit = if (oneMove && direct != null && skipReason.isEmpty()) {
+                query.ready?.takeIf { it.scope.profile == LabEngines.forecastProfile(context) }
+                    ?.answer(position, legalMoves)
+            } else null
+            val values = if (hit != null) listOf(hit.candidate) else engine.analyze(
                 sfen, position, count, run.budgetMs,
                 // In one-move mode no provisional move is actionable. Do not build
                 // candidates for each interim PV or enqueue their overlay redraws.
@@ -173,6 +180,14 @@ internal class ReviewAnalysis(
             )
             val decidedAt = SystemClock.elapsedRealtime()
             if (!current()) return null
+            val source = when {
+                hit != null -> "先読み（相手${hit.rank}位）"
+                finalStage == LabStage.BOOK -> "定跡"
+                finalStage == LabStage.FALLBACK -> "代替探索"
+                else -> "通常探索"
+            }
+            query.timing.source(source)
+            Log.i("ShogiPerf", "turn=$generation source=$source")
             OverlaySettings.saveAlignment(context, state.offsetX, state.offsetY)
             prefs.edit().putString("last_auto_sfen", sfen).apply()
             traceExpected = values.firstOrNull()?.let { TraceExpected(revision, position, it) }

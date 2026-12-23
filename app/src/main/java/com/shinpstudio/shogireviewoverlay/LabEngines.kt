@@ -49,6 +49,11 @@ internal object LabEngines {
         selected(context) == LabEngine.MINI -> 1000
         else -> materialBudget(OverlaySettings.preferences(context).getInt("think_ms", 1200))
     }
+    fun forecastProfile(context: Context) = ReviewForecast.Profile(
+        selected(context), thinkMillis(context), OverlaySettings.threads(context),
+        OverlaySettings.hashMb(context), OverlaySettings.count(context),
+    )
+
     fun path(context: Context, engine: LabEngine) =
         File(context.applicationInfo.nativeLibraryDir, engine.library)
     private val hashes = mapOf(
