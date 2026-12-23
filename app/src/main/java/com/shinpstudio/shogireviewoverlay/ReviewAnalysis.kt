@@ -29,7 +29,7 @@ internal class ReviewAnalysis(
         val revision: Long, val generation: Long, val turn: Side, val motionOnly: Boolean,
         val oneMove: Boolean, val geometry: BoardRect, val hands: Pair<BoardRect, BoardRect>?,
         val skipReason: String, val lastSquare: Int?, val timing: ReviewTiming,
-        val ready: ReviewForecast.Ready?,
+        val ready: ReviewForecast.Ready?, val verifiedTiles: Boolean,
     )
 
     fun analyze(
@@ -44,7 +44,8 @@ internal class ReviewAnalysis(
 
         if (!current()) return null
         val selected = OverlaySettings.target(context)
-        if (activeTarget != selected || stateRevision != revision) {
+        val sameCapture = activeTarget == selected && stateRevision == revision
+        if (!sameCapture) {
             val targetChanged = activeTarget != selected
             activeTarget = selected
             stateRevision = revision
@@ -59,7 +60,11 @@ internal class ReviewAnalysis(
         }
         // Every manual frame goes through recognition. Do not infer trays across
         // a gesture (including an unconfirmed or user-selected promotion).
-        recognizer.clearCache()
+        // The V8 cascade resamples all 81 tiles from this new frame. Only
+        // byte-identical classifier inputs at unchanged geometry can skip inference.
+        if (oneMove && sameCapture && query.verifiedTiles && skipReason.isEmpty())
+            recognizer.clearCache(keepExactTiles = true)
+        else recognizer.clearCache()
         if (oneMove) this.lastState = null
         val count = if (oneMove) 1 else OverlaySettings.count(context)
         val millis = LabEngines.thinkMillis(context)

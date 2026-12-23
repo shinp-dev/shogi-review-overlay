@@ -35,7 +35,8 @@ public class QuestReviewTurnTest {
     private final Clock clock = new Clock();
     private final List<QuestReviewTurn.End> ends = new ArrayList<>();
     private final List<QuestReviewTurn.Sample> snapshots = new ArrayList<>();
-    private QuestReviewTurn turn = new QuestReviewTurn(clock, true, ends::add);
+    private final QuestReviewTurn.RefreshPolicy policy = new QuestReviewTurn.RefreshPolicy();
+    private QuestReviewTurn turn = new QuestReviewTurn(clock, true, policy, ends::add);
 
     private void frame() {
         check(!turn.acceptFrame()); // a retained image before attachment
@@ -612,6 +613,134 @@ public class QuestReviewTurnTest {
         check(!take("after", 10) && probes.isEmpty());
         check(take("after", 11) && !snapshots.get(1).confirmsProjection());
         snapshots.get(1).verified(true);
+        ended(CONFIRMED);
+    }
+
+    private static final long FIRST_FRAME = 1_000_000_000L;
+    private static final long NEXT_FRAME = FIRST_FRAME + 300_000_000L;
+    private final List<QuestReviewTurn.Recheck> refreshes = new ArrayList<>();
+    private int matched;
+    private QuestReviewTurn.Recheck refresh() {
+        var probe = early();
+        clock.advance(70); // recognition runs in parallel with the 300 ms stability interval
+        check(probe.offer("after", FIRST_FRAME, refreshes::add));
+        clock.advance(229);
+        check(refreshes.isEmpty() && snapshots.isEmpty());
+        clock.advance(1);
+        check(refreshes.size() == 1 && snapshots.isEmpty() && !turn.claimGesture());
+        return refreshes.get(0);
+    }
+
+    @Test public void newProjectionConfirmsOnlyOnceWithoutSpendingTheNextWindowSlot() {
+        var pacer = new QuestScreenshotPacer();
+        check(pacer.acquireOrDelay(clock.now()) == 0); // preflight
+        clock.advance(20 + 114); // preflight copy and gesture
+        var checkFrame = refresh();
+        clock.advance(20);
+        check(checkFrame.awaiting());
+        checkFrame.complete("after", NEXT_FRAME, () -> matched++);
+        checkFrame.complete("after", NEXT_FRAME + 1, () -> matched++);
+        checkFrame.unavailable();
+        check(matched == 1 && turn.snapshotCount() == 0 && snapshots.isEmpty());
+        check(pacer.acquireOrDelay(clock.now() + 80) == 0);
+        ended(CONFIRMED);
+    }
+
+    @Test public void repeatedBackwardsOrTooEarlyProjectionStillNeedsAnIndependentWindow() {
+        for (long id : new long[]{FIRST_FRAME, FIRST_FRAME - 1, NEXT_FRAME - 1, 0, Long.MIN_VALUE}) {
+            var trial = new QuestReviewTurnTest();
+            var checkFrame = trial.refresh();
+            checkFrame.complete("after", id, () -> { throw new AssertionError(); });
+            check(trial.snapshots.size() == 1 && !checkFrame.awaiting());
+            var window = trial.snapshots.get(0);
+            check(window.sampled("after", 78) && window.confirmsProjection());
+            window.verified(true);
+            trial.ended(CONFIRMED);
+        }
+    }
+
+    @Test public void animationOrUntrustedFinalImageRequiresTwoNewWindowSamples() {
+        for (String key : new String[]{"effect", "before", null}) {
+            var trial = new QuestReviewTurnTest();
+            trial.refresh().complete(key, NEXT_FRAME, () -> { throw new AssertionError(); });
+            check(!trial.snapshots.get(0).sampled("after", 78));
+            check(trial.take("after", 79));
+            trial.snapshots.get(1).verified(true);
+            trial.ended(CONFIRMED);
+        }
+    }
+
+    @Test public void silentRefreshArmsWindowWithItsOwnTimeoutAndRejectsLateFrames() {
+        var checkFrame = refresh();
+        clock.advance(89);
+        check(snapshots.isEmpty());
+        clock.advance(1);
+        check(snapshots.size() == 1 && !checkFrame.awaiting());
+        checkFrame.complete("after", NEXT_FRAME, () -> matched++);
+        checkFrame.unavailable();
+        check(matched == 0 && snapshots.size() == 1);
+        clock.advance(850 + 300);
+        check(!snapshots.get(0).sampled("after", 78));
+        check(!snapshots.get(1).sampled("after", 79));
+        check(take("after", 80));
+        snapshots.get(2).verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void lateCallbackCannotBeatDelayedTimeoutHandler() {
+        var checkFrame = refresh();
+        clock.time += 90;
+        checkFrame.complete("after", NEXT_FRAME, () -> matched++);
+        check(matched == 0 && snapshots.size() == 1);
+        turn.cancel();
+        ended(CANCELLED);
+    }
+
+    @Test public void failedReaderSwitchFallsBackImmediately() {
+        check(early().offer("after", FIRST_FRAME, check -> { throw new IllegalStateException(); }));
+        clock.advance(300);
+        check(snapshots.size() == 1 && snapshots.get(0).sampled("after", 78));
+        snapshots.get(0).verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void changedGenerationInvalidatesRefreshAndBothTimers() {
+        var checkFrame = refresh();
+        turn.cancel();
+        checkFrame.complete("after", NEXT_FRAME, () -> matched++);
+        checkFrame.unavailable();
+        check(matched == 0 && snapshots.isEmpty());
+        ended(CANCELLED);
+    }
+
+    @Test public void silentRefreshAndSilentWindowsDoNotExtendTheGestureDeadline() {
+        refresh();
+        clock.advance(4_500 - 350 - 1);
+        check(ends.isEmpty() && snapshots.size() > 1);
+        clock.advance(1);
+        ended(UNCONFIRMED);
+    }
+
+    @Test public void failedRefreshSkipsOnlyNewSurfaceRequestsDuringCooldown() {
+        var checkFrame = refresh();
+        checkFrame.unavailable();
+        var failedAt = clock.now();
+        check(!policy.available(failedAt + 4999) && policy.available(failedAt + 5000));
+        var first = snapshots.get(0);
+        check(first.sampled("after", 78));
+        first.verified(true);
+        check(ends.equals(List.of(CONFIRMED)) && clock.queue.isEmpty());
+
+        probes.clear();
+        snapshots.clear();
+        ends.clear();
+        turn = new QuestReviewTurn(clock, true, policy, ends::add);
+        check(early().offer("after", FIRST_FRAME, c -> { throw new AssertionError(); }));
+        clock.advance(300);
+        var second = snapshots.get(0);
+        check(second.sampled("after", 79) && second.confirmsProjection());
+        second.verified(true);
+        check(policy.available(failedAt + 5000));
         ended(CONFIRMED);
     }
 }

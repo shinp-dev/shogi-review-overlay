@@ -40,4 +40,16 @@ public class ReviewTimingTest {
         check(text.contains("解析のみ") && text.contains("解析 300") &&
             !text.contains("タップ") && !text.contains("撮影要求"));
     }
+
+    @Test public void reportsProjectionAndTheWaitInsidePreflightWithoutDoubleCounting() {
+        var timing = new ReviewTiming(0);
+        timing.next("入力準備", 80);
+        timing.preflightWait(240);
+        timing.next("タップ", 340);
+        var report = timing.finish(824, CONFIRMED, 0);
+        check(report.contains("824ms") && report.contains("入力準備 260"));
+        check(report.contains("撮影待ち 240") && report.contains("画面共有で確認"));
+        check(!report.contains("撮影要求"));
+        check(!new ReviewTiming(0).finish(100, UNCONFIRMED, 0).contains("画面共有で確認"));
+    }
 }

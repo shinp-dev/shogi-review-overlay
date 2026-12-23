@@ -69,7 +69,7 @@ class QuestReviewInputService : AccessibilityService() {
         return Witness(window.id, bounds)
     }
 
-    private fun stillFocused(ticket: Ticket): Boolean = Build.VERSION.SDK_INT >= 34 &&
+    internal fun stillFocused(ticket: Ticket): Boolean = Build.VERSION.SDK_INT >= 34 &&
         service === this && ticket.owner === this &&
         runCatching { reviewWindow() == ticket.window }.getOrDefault(false)
 
@@ -138,7 +138,7 @@ class QuestReviewInputService : AccessibilityService() {
     internal fun tryMove(
         ticket: Ticket, originalStamp: String, suggestion: ReviewAnalysis.Suggestion,
         stillCurrent: () -> Boolean, claimGesture: () -> Boolean, report: (String) -> Unit,
-        generation: Long, complete: (Boolean, Long) -> Unit,
+        generation: Long, timing: ReviewTiming, complete: (Boolean, Long) -> Unit,
     ) {
         fun fail(reason: String) {
             try { if (stillCurrent()) report(reason) } finally { complete(false, 0L) }
@@ -178,6 +178,7 @@ class QuestReviewInputService : AccessibilityService() {
                 val now = SystemClock.elapsedRealtime()
                 if (!QuestReviewInputPlan.fresh(ticket.at, screenshotRequested, now) ||
                     !stillCurrent() || !claimGesture()) { complete(false, 0L); return@snapshot }
+                timing.preflightWait(shot.requestedAt - screenshotRequested)
                 val token = shot.token
                 val started = try {
                     dispatchGesture(gesture, object : GestureResultCallback() {

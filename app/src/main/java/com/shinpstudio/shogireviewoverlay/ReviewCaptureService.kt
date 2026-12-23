@@ -87,6 +87,7 @@ class ReviewCaptureService : Service() {
     }
 
     private val workers = ReviewWorkers(this, main)
+    private val refreshPolicy = QuestReviewTurn.RefreshPolicy()
     private val forecast = ReviewForecast(
         open = { profile -> ForecastSearch(applicationContext, profile) },
         failure = { error -> Log.w(TAG, "Lookahead skipped", error) },
@@ -106,10 +107,28 @@ class ReviewCaptureService : Service() {
             revision, permit, LabEngines.forecastProfile(this@ReviewCaptureService)
         ) else null
         val ready = forecast.take(scope)
+        val verifiedTiles = owner.takeVerifiedTiles(if (oneMove) permit else null)
+        private var onRefresh: (() -> Unit)? = null
+
+        // requestFreshFrame swaps the reader. Only its first new frame may
+        // complete this check. Never route the refresh through analysis.
+        fun refreshProjection(onFrame: () -> Unit) {
+            checkNotNull(appWindow).requestFreshFrame()
+            onRefresh = onFrame
+        }
+
+        fun frameAvailable() {
+            val callback = onRefresh
+            onRefresh = null
+            if (callback != null) callback() else grabFrame(this)
+        }
+
         var matched: ShogiPosition? = null
         var forecastStarted = false
         val generation = OverlayService.labGenerations.next()
-        val cycle: QuestReviewTurn = QuestReviewTurn(timer, oneMove) { result -> finishTurn(this, result) }
+        val cycle: QuestReviewTurn = QuestReviewTurn(timer, oneMove, refreshPolicy) {
+            result -> finishTurn(this, result)
+        }
         var overlayHidden = false
         var inputError: String? = null
         val start = Runnable { attachCapture(this) }
@@ -174,6 +193,7 @@ class ReviewCaptureService : Service() {
                 // A human promotion choice becomes known only at this point.
                 startForecast(request, actual)
                 forecast.confirm(request.generation, actual)
+                request.owner.verifiedFor = request.scope?.permit
             } else forecast.clear()
             if (result != QuestReviewTurn.End.ANALYZED) invalidateCaptureLab()
             if (request.owner.inFlight) workers.retire(request.owner)
@@ -214,6 +234,8 @@ class ReviewCaptureService : Service() {
             request.generation, request.owner, geometry, hands, expected, ticket.regions,
             snapshot = { valid, callback -> ticket.owner.snapshot(ticket, valid, callback) },
             projection = { appWindow?.latestFrame }, current = current,
+            refreshProjection = request::refreshProjection,
+            focused = { ticket.owner.stillFocused(ticket) },
             onMatched = { request.matched = it },
         )
         val promotion = suggestion.move.promote || expected.size > 1
@@ -228,7 +250,7 @@ class ReviewCaptureService : Service() {
                 }, { reason ->
                     request.inputError = "1手入力に失敗：$reason"
                     Log.i(TAG, "turn=${request.generation} skip=$reason")
-                }, request.generation) { dispatched, preflightToken ->
+                }, request.generation, timing = request.timing) { dispatched, preflightToken ->
                 if (!current()) { cycle.cancel(); return@tryMove }
                 val now = SystemClock.elapsedRealtime()
                 if (dispatched) {
@@ -323,7 +345,7 @@ class ReviewCaptureService : Service() {
             virtualDisplay = display
             if (ReviewProjection.appWindowOnly) {
                 appWindow = AppWindowCapture(display, main, density, ::displaySize, ::onAppAvailabilityChanged) {
-                    active?.let { grabFrame(it) }
+                    active?.frameAvailable()
                 }
                 saveStatus(appCaptureStatus(AppWindowCapture.Availability.WAITING))
             } else {
@@ -481,7 +503,7 @@ class ReviewCaptureService : Service() {
             }
             val query = ReviewAnalysis.Query(request.revision, request.generation, request.turn,
                 request.motionOnly, request.oneMove, geometry, hands, skipReason, lastSquare, request.timing,
-                request.ready)
+                request.ready, request.verifiedTiles)
             Log.d(TAG, "turn=${request.generation} fresh_frame_received")
             request.owner.submitFrame(frame, compute = { bitmap ->
                 val stamp = input?.let { QuestCaptureFingerprint.bitmap(bitmap, it.regions) }

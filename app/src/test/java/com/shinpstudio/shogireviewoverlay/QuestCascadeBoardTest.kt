@@ -71,4 +71,30 @@ class QuestCascadeBoardTest {
         pipeline.read(board, structure, glyph)
         assertEquals(listOf(81, 1, 81), batches)
     }
+
+    @Test fun consecutivePressResamplesTheWholePositionAndReclassifiesBothMovedSquares() {
+        val live = QuestCascadeBoard(exactTiles = true)
+        val batches = mutableListOf<Int>()
+        val structure = QuestCascadeBoard.Classifier { colors, n ->
+            batches += n
+            FloatArray(n * 3).also { scores ->
+                for (i in 0 until n) {
+                    val occupied = colors[i * 3 * 32 * 32] < 0.25f
+                    scores[i * 3 + if (occupied) 1 else 0] = 12f
+                }
+            }
+        }
+        val glyph = QuestCascadeBoard.Classifier { _, n -> FloatArray(n * 14) }
+        fun board(row: Int) = pixels().also { input ->
+            for (y in row * 40 until (row + 1) * 40) for (x in 0 until 40)
+                input.pixels[y * 360 + x] = 0
+        }
+        val first = live.read(board(6), structure, glyph)
+        assertArrayEquals(first, live.read(board(6), structure, glyph))
+        val moved = live.read(board(5), structure, glyph)
+        assertEquals(listOf(81, 2), batches)
+        assertEquals(0, moved[54])
+        assertEquals(1, moved[45])
+        assertArrayEquals(QuestCascadeBoard(exactTiles = true).read(board(5), structure, glyph), moved)
+    }
 }

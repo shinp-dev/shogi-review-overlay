@@ -16,6 +16,8 @@ internal class QuestInputVerifier(
     private val snapshot: (() -> Boolean, (QuestWindowShot?) -> Unit) -> Unit,
     private val projection: () -> CaptureLease<Image>?,
     private val current: () -> Boolean,
+    private val refreshProjection: (() -> Unit) -> Unit,
+    private val focused: () -> Boolean,
     private val onMatched: (ShogiPosition) -> Unit,
 ) {
     private val tag = "ShogiReviewOneMove"
@@ -46,7 +48,7 @@ internal class QuestInputVerifier(
                 key to position
             }) { result ->
                 val (key, position) = result.getOrNull() ?: return@submitFrame
-                if (current() && probe.offer(key, timestamp)) {
+                if (current() && probe.offer(key, timestamp, ::recheck)) {
                     projected = Projected(frame, position, key)
                     Log.d(tag, "turn=$generation projection_prepared")
                 }
@@ -54,6 +56,45 @@ internal class QuestInputVerifier(
         } catch (error: Exception) {
             lease.close()
             Log.w(tag, "Projection preparation skipped", error)
+        }
+    }
+
+    // The first image was recognized directly as a legal outcome. The second
+    // must be newly acquired after the full interval, still focused and current,
+    // with identical RGB throughout the board and both hands.
+    private fun recheck(check: QuestReviewTurn.Recheck) {
+        val first = projected
+        if (first == null || !current() || worker.inFlight || !worker.usesV8 || !focused()) {
+            check.unavailable()
+            return
+        }
+        refreshProjection refresh@{
+            if (!check.awaiting()) return@refresh
+            val frame = projection()
+            if (frame == null || frame === first.source || !current() || worker.inFlight || !focused()) {
+                check.unavailable()
+                return@refresh
+            }
+            val lease = frame.retain()
+            try {
+                val timestamp = lease.get().timestamp
+                worker.submitFrame(lease, compute = { bitmap ->
+                    QuestCaptureFingerprint.bitmap(bitmap, regions)
+                }) { result ->
+                    if (!check.awaiting()) return@submitFrame
+                    val key = result.getOrNull()?.takeIf {
+                        current() && worker.usesV8 && projectionUnchanged(frame, it) && focused()
+                    }
+                    check.complete(key, timestamp) {
+                        onMatched(first.position)
+                        Log.d(tag, "turn=$generation confirmed_by_projection")
+                    }
+                }
+            } catch (error: Exception) {
+                lease.close()
+                check.unavailable()
+                Log.w(tag, "Projection refresh skipped", error)
+            }
         }
     }
 
