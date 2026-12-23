@@ -33,13 +33,13 @@ class QuestReviewInputService : AccessibilityService() {
         private val copies = Executors.newSingleThreadExecutor { task -> Thread(task, "quest-window-copy") }
         private const val QUEST = "fm.wars.shogiquest"
 
-        internal fun begin(frame: Bitmap, geometry: BoardRect, hands: Pair<BoardRect, BoardRect>?): Ticket? {
+        internal fun begin(width: Int, height: Int, geometry: BoardRect, hands: Pair<BoardRect, BoardRect>?): Ticket? {
             if (Build.VERSION.SDK_INT < 34 || hands == null) return null
             val owner = service ?: return null
             val window = owner.reviewWindow() ?: return null
             // MediaProjection app-window shares full display coordinates only in this case.
-            if (window.bounds != Rect(0, 0, frame.width, frame.height)) return null
-            fun region(r: BoardRect): Rect = r.pixels(frame.width, frame.height).let {
+            if (window.bounds != Rect(0, 0, width, height)) return null
+            fun region(r: BoardRect): Rect = r.pixels(width, height).let {
                 Rect(it.left.roundToInt(), it.top.roundToInt(), it.right.roundToInt(), it.bottom.roundToInt())
             }
             val board = region(geometry)

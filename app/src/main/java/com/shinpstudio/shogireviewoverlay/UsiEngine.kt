@@ -57,8 +57,13 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
     }
 
     private var session: Session? = null
+    private val book = if (keepAlive) ReviewOpeningBook.Reader(context) else null
 
     @Synchronized override fun close() {
+        try { closeProcess() } finally { book?.close() }
+    }
+
+    private fun closeProcess() {
         val active = session ?: return
         session = null
         try { active.writer.write("quit\n"); active.writer.flush() } catch (_: Exception) {}
@@ -82,7 +87,8 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
         if (!isCurrent()) throw CancellationException()
         val entered = SystemClock.elapsedRealtime()
         val selected = LabEngines.selected(context)
-        val bookCandidates = ReviewOpeningBook.lookup(context, position, count, legalMoves)
+        val bookCandidates = book?.lookup(position, count, legalMoves)
+            ?: ReviewOpeningBook.lookup(context, position, count, legalMoves)
         val bookMs = SystemClock.elapsedRealtime() - entered
         if (!isCurrent()) throw CancellationException()
         if (bookCandidates.isNotEmpty()) {
@@ -123,7 +129,7 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
         check(executable.canExecute()) { "選択した将棋解析エンジンがAPKにありません" }
         val options = listOf("setoption name MultiPV value $wanted",
             commands.threadsOption, commands.hashOption) + LabEngines.extraOptions(context, engine)
-        if (session?.let { !it.process.isAlive || it.options != options || it.engine != engine } == true) close()
+        if (session?.let { !it.process.isAlive || it.options != options || it.engine != engine } == true) closeProcess()
         session?.let { return it }
         val active = run {
             val process = ProcessBuilder(executable.absolutePath)
@@ -138,7 +144,7 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
             active.initialize()
             return active
         } catch (error: Exception) {
-            close()
+            closeProcess()
             throw error
         }
     }

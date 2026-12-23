@@ -44,6 +44,14 @@ internal class V8Recognition(
     }
     private val cascade = QuestCascadeBoard(exactTiles = true)
     private var cascadeFrame: Triple<Int, Int, Crop>? = null
+    // Load only the primary Quest models. No synthetic position or inference.
+    fun prepare() {
+        cascadeStructure
+        cascadeGlyph
+        questDigit
+        questHandInk
+    }
+
     fun resetBoardCache() {
         cascade.reset()
         cascadeFrame = null

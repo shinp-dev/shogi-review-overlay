@@ -100,7 +100,19 @@ internal object V8ImageInput {
 
     private data class FilterSample(val start: Int, val weights: FloatArray)
 
-    private fun filterAxis(sourceSize: Int, targetSize: Int): List<FilterSample> = List(targetSize) { index ->
+    // Immutable geometry only. Cells often have the same size, including across
+    // manual presses. No image data, labels or recognition results enter this cache.
+    private val axes = object : LinkedHashMap<Long, List<FilterSample>>(32, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, List<FilterSample>>) = size > 32
+    }
+
+    @Synchronized
+    private fun filterAxis(sourceSize: Int, targetSize: Int): List<FilterSample> {
+        val key = (sourceSize.toLong() shl 32) or targetSize.toLong()
+        return axes.getOrPut(key) { buildAxis(sourceSize, targetSize) }
+    }
+
+    private fun buildAxis(sourceSize: Int, targetSize: Int): List<FilterSample> = List(targetSize) { index ->
         val scale = sourceSize.toDouble() / targetSize
         val radius = max(1.0, scale)
         val center = (index + .5) * scale - .5

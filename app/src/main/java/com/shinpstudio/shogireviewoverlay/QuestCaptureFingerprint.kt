@@ -13,18 +13,10 @@ internal object QuestCaptureFingerprint {
     // the pre-gesture check and for stability comparisons within one source.
     fun bitmap(bitmap: Bitmap, areas: List<Rect>): String? {
         if (areas.isEmpty() || areas.any { it.isEmpty || !Rect(0, 0, bitmap.width, bitmap.height).contains(it) }) return null
-        val dig = MessageDigest.getInstance("SHA-256")
-        val row = IntArray(areas.maxOf { it.width() })
-        val bytes = ByteBuffer.allocate(row.size * 4)
-        val pixels = bytes.asIntBuffer()
-        for (area in areas) for (y in area.top until area.bottom) {
-            bitmap.getPixels(row, 0, area.width(), area.left, y, area.width(), 1)
-            for (x in 0 until area.width()) row[x] = row[x] and 0xffffff
-            pixels.clear()
-            pixels.put(row, 0, area.width())
-            dig.update(bytes.array(), 0, area.width() * 4)
-        }
-        return dig.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+        val digest = QuestRgbDigest(areas.maxOf { it.width() })
+        val pixels = QuestRgbDigest.Pixels(bitmap::getPixels)
+        for (area in areas) digest.append(pixels, area.left, area.top, area.width(), area.height())
+        return digest.finish()
     }
 
     data class Region(val l: Int, val t: Int, val r: Int, val b: Int)

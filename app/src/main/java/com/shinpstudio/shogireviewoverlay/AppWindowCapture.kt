@@ -35,7 +35,7 @@ internal class AppWindowCapture(
     private var visible = false
     private var window: Size? = null
     private var surfaceSize = displaySize()
-    private var reader = createReader(surfaceSize)
+    private var reader = CaptureLease.own(createReader(surfaceSize))
     var availability = Availability.WAITING
         private set
 
@@ -54,12 +54,12 @@ internal class AppWindowCapture(
         spare = null
     }
 
-    var latestFrame: Image? = null
+    var latestFrame: CaptureLease<Image>? = null
         private set
 
     init {
         try {
-            display.surface = reader.surface
+            display.surface = reader.get().surface
         } catch (error: Exception) {
             reader.close()
             throw error
@@ -96,7 +96,7 @@ internal class AppWindowCapture(
                 throw error
             }
             reader.close()
-            reader = replacement
+            reader = CaptureLease.own(replacement)
             surfaceSize = screen
         }
         availability = next
@@ -118,7 +118,7 @@ internal class AppWindowCapture(
             throw error
         }
         val previous = reader
-        reader = replacement
+        reader = CaptureLease.own(replacement)
         releaseFrame()
         previous.close()
         handler.removeCallbacks(prepareSpare)
@@ -126,11 +126,11 @@ internal class AppWindowCapture(
     }
 
     private fun createReader(size: Size): ImageReader =
-        ImageReader.newInstance(size.width, size.height, PixelFormat.RGBA_8888, 3).apply {
-            // One image can be retained for a static review board. Two more slots
-            // let acquireLatestImage discard older buffers.
+        ImageReader.newInstance(size.width, size.height, PixelFormat.RGBA_8888, 4).apply {
+            // Keep two slots for acquireLatestImage even while a worker copies a
+            // previous frame and the handler holds the latest static board.
             setOnImageAvailableListener({ source ->
-                if (source !== reader) return@setOnImageAvailableListener
+                if (!reader.owns(source)) return@setOnImageAvailableListener
                 val frame = try { source.acquireLatestImage() } catch (_: IllegalStateException) { null }
                     ?: return@setOnImageAvailableListener
                 if (availability != Availability.READY) {
@@ -138,7 +138,7 @@ internal class AppWindowCapture(
                     return@setOnImageAvailableListener
                 }
                 releaseFrame()
-                latestFrame = frame
+                latestFrame = reader.child(frame)
                 onFrame()
             }, handler)
         }

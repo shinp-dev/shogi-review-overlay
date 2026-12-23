@@ -20,9 +20,11 @@ data class BoardRecognition(
 
 /** 81-square offline grayscale CNN; hand recognition and legal/inventory checks remain separate. */
 class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
-    private val cnnAsset = context.assets.open("shogi_cnn_v1.txt")
-        .bufferedReader().use { it.readText() }
-    private val cnn = CnnPieceModel(cnnAsset)
+    // The legacy classifier is unnecessary for normal V8 review.
+    private val cnnAsset by lazy(LazyThreadSafetyMode.NONE) {
+        context.assets.open("shogi_cnn_v1.txt").bufferedReader().use { it.readText() }
+    }
+    private val cnn by lazy(LazyThreadSafetyMode.NONE) { CnnPieceModel(cnnAsset) }
     private val cache = BoardAlignment.CnnCache()
     private var pixelsBuffer = IntArray(0)
     private var cacheGeometry = ""
@@ -43,6 +45,10 @@ class ShogiScreenRecognizer(private val context: Context) : AutoCloseable {
 
     private fun v8ForQuest(): V8Recognition =
         v8 ?: V8Recognition(context, questHands).also { v8 = it }
+
+    internal fun prepare() {
+        if (OverlaySettings.useV8(context)) v8ForQuest().prepare() else cnn
+    }
 
     fun recognize(frame: Bitmap, geometry: BoardRect, turn: Side, diagnostic: Boolean = false,
                   handFrames: Pair<BoardRect,BoardRect>? = null): BoardRecognition {
