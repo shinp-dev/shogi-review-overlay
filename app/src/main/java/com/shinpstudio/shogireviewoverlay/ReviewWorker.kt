@@ -30,13 +30,16 @@ internal class ReviewWorker(private val context: Context, private val main: Hand
         }
     }
 
-    // One optional handshake per worker. Recognition and book hits do not wait
-    // for it. UsiEngine serializes process access including retirement.
+    // Stage the bundled book before the first search, independently of image
+    // recognition. Neither the file install nor the handshake starts a search.
     fun warmUp() {
         if (warmRequested || retired) return
         warmRequested = true
         val engine = usi.value
         Thread({
+            if (retired) return@Thread
+            try { ReviewOpeningBook.prepare(context) }
+            catch (error: Exception) { android.util.Log.w("ShogiPerf", "Book preparation skipped", error) }
             try { engine.warmUp { !retired } }
             catch (error: Exception) { android.util.Log.w("ShogiPerf", "Engine warm-up skipped", error) }
         }, "shogi-review-start").start()

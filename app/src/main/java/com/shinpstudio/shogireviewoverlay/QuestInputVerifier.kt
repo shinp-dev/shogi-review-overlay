@@ -25,15 +25,17 @@ internal class QuestInputVerifier(
     private var prepared: Prepared? = null
 
     // Main looper only. The controller accepts at most one early observation.
-    private var projected: ShogiPosition? = null
+    private data class Projected(val source: CaptureLease<Image>, val position: ShogiPosition, val stamp: String)
+    // Identity only. This does not retain the image or access a released handle.
+    private var projected: Projected? = null
 
-    fun projectionTime(): Long? = runCatching { projection()?.get()?.timestamp }.getOrNull()
+    fun projectionTime(): Long = runCatching { projection()?.get()?.timestamp }.getOrNull() ?: 0L
 
-    fun probe(probe: QuestReviewTurn.Projection, baseline: Long) {
+    fun probe(probe: QuestReviewTurn.Projection) {
         if (!current() || worker.inFlight || !worker.usesV8) return
         val frame = projection() ?: return
         val timestamp = runCatching { frame.get().timestamp }.getOrNull() ?: return
-        if (timestamp <= baseline) return
+        if (!probe.canRead(timestamp)) return
         val lease = frame.retain()
         try {
             worker.submitFrame(lease, compute = early@{ bitmap ->
@@ -43,8 +45,8 @@ internal class QuestInputVerifier(
                 key to position
             }) { result ->
                 val (key, position) = result.getOrNull() ?: return@submitFrame
-                if (current() && probe.offer(key, baseline, timestamp)) {
-                    projected = position
+                if (current() && probe.offer(key, timestamp)) {
+                    projected = Projected(frame, position, key)
                     Log.d(tag, "turn=$generation projection_prepared")
                 }
             }
@@ -104,6 +106,17 @@ internal class QuestInputVerifier(
             sample.verified(false)
             return
         }
+        // A *different*, fresh window screenshot has already matched the first
+        // projection after the stability interval. Recopying that same immutable
+        // Image as a third check cannot add evidence. A replacement still needs a read.
+        if (early != null && early.source === frame) {
+            window.recycle()
+            val matches = worker.usesV8 &&
+                QuestInputSettlement.confirmsProjection(expected, early.position, stamp, early.stamp)
+            Log.d(tag, "turn=$generation verify=${sample.id} hybrid=true sameFrame=true expected=$matches")
+            sample.verified(matches)
+            return
+        }
         val lease = frame.retain()
         try {
             worker.submitFrame(lease, window, compute = checkImages@{ copy ->
@@ -115,7 +128,7 @@ internal class QuestInputVerifier(
                 // The early pair must still match the latest projection exactly.
                 // Only two stable window captures permit a cross-source color difference.
                 val matches = if (hybrid) {
-                    worker.usesV8 && QuestInputSettlement.confirmsProjection(expected, early, stamp, key)
+                    worker.usesV8 && QuestInputSettlement.confirmsProjection(expected, early?.position, stamp, key)
                 } else key != null && QuestInputSettlement.matches(
                     expected, reusable?.position ?: read(window), key == stamp
                 ) { read(copy, independent = true) }

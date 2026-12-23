@@ -28,7 +28,7 @@ internal class ReviewAnalysis(
     data class Query(
         val revision: Long, val generation: Long, val turn: Side, val motionOnly: Boolean,
         val oneMove: Boolean, val geometry: BoardRect, val hands: Pair<BoardRect, BoardRect>?,
-        val skipReason: String, val lastSquare: Int?,
+        val skipReason: String, val lastSquare: Int?, val timing: ReviewTiming,
     )
 
     fun analyze(
@@ -73,12 +73,15 @@ internal class ReviewAnalysis(
             if (current()) publish(intent, LabPresentation(run, stage))
         }
         val recognitionStarted = SystemClock.elapsedRealtime()
+        query.timing.next("認識", recognitionStarted)
         val state = try {
             recognizer.recognize(bitmap, geometry, selectedTurn, handFrames = handFrames)
         } catch (error: Exception) {
             BoardRecognition(null, "画像認識に失敗: " + error.message, 0)
         }
-        Log.i("ShogiPerf", "recognition_ms=${SystemClock.elapsedRealtime() - recognitionStarted}")
+        val recognizedAt = SystemClock.elapsedRealtime()
+        query.timing.next("解析", recognizedAt)
+        Log.i("ShogiPerf", "turn=$generation recognition_ms=${recognizedAt - recognitionStarted}")
         if (state.board == null && state.sfen == null) {
             Log.d("ShogiOverlay", state.message + " " +
                 geometry.pixels(bitmap.width, bitmap.height))
@@ -197,6 +200,7 @@ internal class ReviewAnalysis(
             }
             val move = values.first().move
             val expected = QuestReviewInputPlan.outcomes(position, move, legalMoves)
+            query.timing.next("入力準備", decidedAt)
             return Suggestion(position, move, state.handCrops, expected, legalMoves, decidedAt)
         } catch (error: Exception) {
             if (!current()) return null

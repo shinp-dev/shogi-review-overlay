@@ -460,7 +460,7 @@ public class QuestReviewTurnTest {
     private void withProbe(boolean promotion, long token) {
         frame();
         turn.analysisReady(() -> check(turn.beginInput("before", promotion, snapshots::add)));
-        check(turn.claimGesture());
+        check(turn.claimGesture(100));
         turn.inputCompleted(true, token, probes::add);
         check(!turn.claimGesture());
     }
@@ -479,8 +479,8 @@ public class QuestReviewTurnTest {
         clock.advance(114);
         var probe = early();
         clock.advance(70); // copy and direct recognition overlap the stability interval
-        check(probe.offer("after", 100, 101));
-        check(!probe.offer("after", 100, 102));
+        check(probe.offer("after", 101));
+        check(!probe.offer("after", 102));
         clock.advance(229);
         check(snapshots.isEmpty() && ends.isEmpty());
         clock.advance(1);
@@ -495,12 +495,13 @@ public class QuestReviewTurnTest {
 
     @Test public void staleProjectionOrSlowReadKeepsOriginalWindowSchedule() {
         var probe = early();
-        check(!probe.offer("after", 0, 1));
-        check(!probe.offer("after", 100, 100));
-        check(!probe.offer("after", 100, 99));
-        check(!probe.offer("before", 100, 101));
+        check(!probe.canRead(99));
+        check(!probe.canRead(100));
+        check(!probe.offer("after", 100));
+        check(!probe.offer("after", 99));
+        check(!probe.offer("before", 101));
         clock.advance(150);
-        check(!probe.offer("after", 100, 102));
+        check(!probe.offer("after", 102));
         check(!snapshots.get(0).sampled("after", 78));
         check(take("after", 79) && !snapshots.get(1).confirmsProjection());
         snapshots.get(1).verified(true);
@@ -508,7 +509,7 @@ public class QuestReviewTurnTest {
     }
 
     @Test public void effectAfterProjectionNeedsAnotherWindow() {
-        check(early().offer("effect", 100, 101));
+        check(early().offer("effect", 101));
         clock.advance(300);
         check(!snapshots.get(0).sampled("after", 78));
         check(take("after", 79));
@@ -518,7 +519,7 @@ public class QuestReviewTurnTest {
     }
 
     @Test public void duplicatedPreflightCannotValidateProjection() {
-        check(early().offer("after", 100, 101));
+        check(early().offer("after", 101));
         clock.advance(300);
         check(!snapshots.get(0).sampled("after", 77));
         check(!take("after", 76));
@@ -529,7 +530,7 @@ public class QuestReviewTurnTest {
     }
 
     @Test public void lostFirstWindowDiscardsEarlyPosition() {
-        check(early().offer("after", 100, 101));
+        check(early().offer("after", 101));
         clock.advance(300 + 850);
         check(!snapshots.get(0).sampled("after", 100));
         check(!take("after", 78));
@@ -539,7 +540,7 @@ public class QuestReviewTurnTest {
     }
 
     @Test public void finalProjectionChangedRequiresTwoNewObservations() {
-        check(early().offer("after", 100, 101));
+        check(early().offer("after", 101));
         clock.advance(300);
         check(snapshots.get(0).sampled("after", 78));
         snapshots.get(0).verified(false);
@@ -553,7 +554,7 @@ public class QuestReviewTurnTest {
     @Test public void cancellationInvalidatesPendingProjection() {
         var probe = early();
         turn.cancel();
-        check(!probe.offer("after", 100, 101));
+        check(!probe.offer("after", 101));
         ended(CANCELLED);
     }
 
@@ -576,6 +577,40 @@ public class QuestReviewTurnTest {
         withProbe(false, 0);
         check(!take("after", 1) && probes.isEmpty());
         check(take("after", 2));
+        snapshots.get(1).verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void redrawDuringGestureIsEligibleButCannotConfirmAlone() {
+        frame();
+        turn.analysisReady(() -> check(turn.beginInput("before", false, snapshots::add)));
+        check(turn.claimGesture(100));
+        clock.advance(76);
+        long redraw = 101; // destination tap causes the one and only change
+        clock.advance(38);
+        check(!turn.claimGesture(redraw)); // duplicate may not overwrite the lower bound
+        turn.inputCompleted(true, 9000, probes::add);
+        clock.advance(50);
+        var projection = probes.get(0);
+        check(projection.canRead(redraw));
+        check(projection.offer("after", redraw));
+        clock.advance(299);
+        check(ends.isEmpty() && snapshots.isEmpty());
+        clock.advance(1);
+        var window = snapshots.get(0);
+        check(window.sampled("after", 9001) && window.confirmsProjection());
+        check(ends.isEmpty());
+        window.verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void noDispatchBaselineUsesTwoWindowCaptures() {
+        frame();
+        turn.analysisReady(() -> check(turn.beginInput("before", false, snapshots::add)));
+        check(turn.claimGesture(0));
+        turn.inputCompleted(true, 9, probes::add);
+        check(!take("after", 10) && probes.isEmpty());
+        check(take("after", 11) && !snapshots.get(1).confirmsProjection());
         snapshots.get(1).verified(true);
         ended(CONFIRMED);
     }

@@ -21,6 +21,10 @@ internal object ReviewOpeningBook {
 
     private var checkedAsset = false
 
+    // Stage only the same bundled file that lookup requires. No position,
+    // database connection or candidate is created by preparation.
+    fun prepare(context: Context) { databaseFile(context) }
+
     @Synchronized
     private fun databaseFile(context: Context): File? {
         val file = File(context.filesDir, FILE_NAME)
@@ -30,7 +34,7 @@ internal object ReviewOpeningBook {
         val tmp = File(context.filesDir, "$FILE_NAME.tmp")
         try {
             context.assets.open(FILE_NAME).use { input ->
-                tmp.outputStream().use { output -> input.copyTo(output) }
+                tmp.outputStream().use { output -> input.copyTo(output, 256 * 1024) }
             }
             check(tmp.renameTo(file)) { "Cannot install opening book" }
             return file
