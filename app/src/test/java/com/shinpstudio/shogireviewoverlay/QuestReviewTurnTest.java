@@ -398,7 +398,7 @@ public class QuestReviewTurnTest {
 
     @Test public void fastRepliesRespectAndroidWindowIntervalAndNextPress() {
         var pacer = new QuestScreenshotPacer();
-        // Preflight followed by the 143 ms gesture, then a zero-latency pair.
+        // Preflight followed by the 143 ms drop gesture, then a zero-latency pair.
         check(pacer.acquireOrDelay(0) == 0);
         clock.advance(143);
         moved(false);
@@ -452,6 +452,130 @@ public class QuestReviewTurnTest {
         check(!take("after", 1));
         check(take("after", 2));
         check(!snapshots.get(1).confirms(old));
+        snapshots.get(1).verified(true);
+        ended(CONFIRMED);
+    }
+    private final List<QuestReviewTurn.Projection> probes = new ArrayList<>();
+
+    private void withProbe(boolean promotion, long token) {
+        frame();
+        turn.analysisReady(() -> check(turn.beginInput("before", promotion, snapshots::add)));
+        check(turn.claimGesture());
+        turn.inputCompleted(true, token, probes::add);
+        check(!turn.claimGesture());
+    }
+
+    private QuestReviewTurn.Projection early() {
+        withProbe(false, 77);
+        clock.advance(49);
+        check(probes.isEmpty());
+        clock.advance(1);
+        return probes.get(0);
+    }
+
+    @Test public void earlyPositionStillNeedsAnIndependentWindowAndFinalCheck() {
+        var pacer = new QuestScreenshotPacer();
+        check(pacer.acquireOrDelay(0) == 0);
+        clock.advance(114);
+        var probe = early();
+        clock.advance(70); // copy and direct recognition overlap the stability interval
+        check(probe.offer("after", 100, 101));
+        check(!probe.offer("after", 100, 102));
+        clock.advance(229);
+        check(snapshots.isEmpty() && ends.isEmpty());
+        clock.advance(1);
+        check(clock.now() - 114 == 350 && pacer.acquireOrDelay(clock.now()) == 0);
+        var window = snapshots.get(0);
+        check(window.sampled("after", 78) && window.confirmsProjection());
+        check(!turn.claimGesture() && ends.isEmpty());
+        window.verified(true);
+        check(pacer.acquireOrDelay(clock.now() + 339) == 1);
+        ended(CONFIRMED);
+    }
+
+    @Test public void staleProjectionOrSlowReadKeepsOriginalWindowSchedule() {
+        var probe = early();
+        check(!probe.offer("after", 0, 1));
+        check(!probe.offer("after", 100, 100));
+        check(!probe.offer("after", 100, 99));
+        check(!probe.offer("before", 100, 101));
+        clock.advance(150);
+        check(!probe.offer("after", 100, 102));
+        check(!snapshots.get(0).sampled("after", 78));
+        check(take("after", 79) && !snapshots.get(1).confirmsProjection());
+        snapshots.get(1).verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void effectAfterProjectionNeedsAnotherWindow() {
+        check(early().offer("effect", 100, 101));
+        clock.advance(300);
+        check(!snapshots.get(0).sampled("after", 78));
+        check(take("after", 79));
+        check(!snapshots.get(1).confirmsProjection() && snapshots.get(1).confirms(snapshots.get(0)));
+        snapshots.get(1).verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void duplicatedPreflightCannotValidateProjection() {
+        check(early().offer("after", 100, 101));
+        clock.advance(300);
+        check(!snapshots.get(0).sampled("after", 77));
+        check(!take("after", 76));
+        check(!take("after", 78));
+        check(take("after", 79));
+        snapshots.get(3).verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void lostFirstWindowDiscardsEarlyPosition() {
+        check(early().offer("after", 100, 101));
+        clock.advance(300 + 850);
+        check(!snapshots.get(0).sampled("after", 100));
+        check(!take("after", 78));
+        check(take("after", 79) && !snapshots.get(2).confirmsProjection());
+        snapshots.get(2).verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void finalProjectionChangedRequiresTwoNewObservations() {
+        check(early().offer("after", 100, 101));
+        clock.advance(300);
+        check(snapshots.get(0).sampled("after", 78));
+        snapshots.get(0).verified(false);
+        check(!take("after", 78));
+        check(!take("after", 79));
+        check(take("after", 80) && !snapshots.get(3).confirmsProjection());
+        snapshots.get(3).verified(true);
+        ended(CONFIRMED);
+    }
+
+    @Test public void cancellationInvalidatesPendingProjection() {
+        var probe = early();
+        turn.cancel();
+        check(!probe.offer("after", 100, 101));
+        ended(CANCELLED);
+    }
+
+    @Test public void cancellationRemovesUnstartedProbe() {
+        withProbe(false, 77);
+        turn.cancel();
+        ended(CANCELLED);
+        check(probes.isEmpty());
+    }
+
+    @Test public void promotionRetainsOriginalDeadlineAndSkipsProjection() {
+        withProbe(true, 77);
+        clock.advance(11999);
+        check(probes.isEmpty() && ends.isEmpty() && !snapshots.isEmpty());
+        clock.advance(1);
+        ended(UNCONFIRMED);
+    }
+
+    @Test public void missingPreflightTimestampDisablesEarlyPath() {
+        withProbe(false, 0);
+        check(!take("after", 1) && probes.isEmpty());
+        check(take("after", 2));
         snapshots.get(1).verified(true);
         ended(CONFIRMED);
     }

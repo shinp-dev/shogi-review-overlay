@@ -1,7 +1,16 @@
 package com.shinpstudio.shogireviewoverlay
 
-/** Only a unique recognized held-piece box is eligible for a user-requested review drop. */
+/** Timing and eligibility rules for a single explicitly requested review move. */
 internal object QuestReviewInputPlan {
+    const val TAP_MS = 38L
+
+    // Keep the existing tray-selection interval for drops. For a board move allow
+    // a full tap duration between releasing the source and pressing the destination.
+    fun destinationAt(move: ShogiMove): Long = if (move.from == null) 105L else 2 * TAP_MS
+
+    fun fresh(ticketAt: Long, requestedAt: Long, now: Long): Boolean =
+        now - ticketAt in 0L..8000L && now - requestedAt in 0L..420L
+
     fun dropBox(position: ShogiPosition, move: ShogiMove, boxes: List<HandCropBox>,
                 tray: HandCropBox): HandCropBox? {
         val type = move.drop ?: return null

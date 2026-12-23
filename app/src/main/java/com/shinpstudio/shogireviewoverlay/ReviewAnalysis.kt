@@ -14,7 +14,7 @@ internal class ReviewAnalysis(
 ) {
     data class Suggestion(val position: ShogiPosition, val move: ShogiMove,
                           val handCrops: List<HandCropBox>, val expected: List<ShogiPosition>,
-                          val legal: List<ShogiMove>)
+                          val legal: List<ShogiMove>, val decidedAt: Long)
 
     private data class TraceFrame(val revision: Long, val box: BoardRect, val frame: ShogiPosition, val at: Long)
     private data class TraceExpected(val revision: Long, val frame: ShogiPosition, val candidate: Candidate)
@@ -84,7 +84,7 @@ internal class ReviewAnalysis(
                 geometry.pixels(bitmap.width, bitmap.height))
         }
         if (!current()) return null
-        status(state.message)
+        if (!oneMove) status(state.message)
         val lastState = this.lastState
         val direct = state.sfen?.let { Sfen.parse(it) }
         val inferred = if (direct == null && state.board != null && lastState != null)
@@ -126,8 +126,8 @@ internal class ReviewAnalysis(
         }
         val turn = selectedTurn
         val position = (direct ?: inferred?.takeIf { it.turn == turn || lastState?.board == state.board })?.copy(turn = turn)
-        // Manual requests still show diagnostic glyphs even if inventory fails.
-        val diagnostics = Intent(context, OverlayService::class.java).apply {
+        // Build the diagnostic overlay for analysis and rejected input only.
+        fun diagnostics() = Intent(context, OverlayService::class.java).apply {
             action = OverlayService.ACTION_CLEAR
             putExtra("uncertain_squares", state.uncertainSquares.toIntArray())
             putExtra("uncertain_dx", state.offsetX)
@@ -135,23 +135,23 @@ internal class ReviewAnalysis(
             putStringArrayListExtra("hand_crops", ArrayList(state.handCrops.map { it.encode() }))
             putStringArrayListExtra("recognized_pieces", ArrayList(state.diagnosticBoard.orEmpty().map { it?.let { p -> recognitionLabel(p) } ?: "" }))
         }
-        sendResult(diagnostics)
-        if (position == null) {
-            status(state.message + "。手番・持ち駒を確定できません")
+        if (!oneMove) sendResult(diagnostics())
+        fun reject(message: String): Suggestion? {
+            if (oneMove) sendResult(diagnostics())
+            status(message)
             return null
         }
+        if (position == null) return reject(state.message + "。手番・持ち駒を確定できません")
         // A selected mover cannot legally leave the other king in check.
         if (ShogiRules.isInCheck(position, turn.opposite)) {
-            status("手番が逆です。反対側の解析ボタンを選んでください")
-            return null
+            return reject("手番が逆です。反対側の解析ボタンを選んでください")
         }
         // Terminal review positions have no candidate arrows by definition.
         val legalMoves = ShogiRules.legalMoves(position)
         if (legalMoves.isEmpty()) {
             if (!oneMove) this.lastState = position
             val reason = if (ShogiRules.isInCheck(position, turn)) "詰み" else "終局"
-            status("合法手なし（$reason）")
-            return null
+            return reject("合法手なし（$reason）")
         }
         val sfen = ReviewStateTracker.format(position)
         if (!current()) return null
@@ -161,19 +161,24 @@ internal class ReviewAnalysis(
             var finalStage = LabStage.FINAL
             val values = engine.analyze(
                 sfen, position, count, run.budgetMs,
-                onProgress = { preview -> show(preview, LabStage.PREVIEW, run) },
+                // In one-move mode no provisional move is actionable. Do not build
+                // candidates for each interim PV or enqueue their overlay redraws.
+                onProgress = if (oneMove) null else { preview -> show(preview, LabStage.PREVIEW, run) },
                 legalMoves = legalMoves, isCurrent = { current() },
                 onFinalKind = { finalStage = it }, runId = run.generation,
-                onFallback = { sendResult(diagnostics) }
+                onFallback = { if (!oneMove) sendResult(diagnostics()) }
             )
+            val decidedAt = SystemClock.elapsedRealtime()
             if (!current()) return null
-            if (!oneMove) this.lastState = position
             OverlaySettings.saveAlignment(context, state.offsetX, state.offsetY)
-            show(values, finalStage, run)
             prefs.edit().putString("last_auto_sfen", sfen).apply()
-            status("認識・探索成功: " + values.joinToString { it.label })
             traceExpected = values.firstOrNull()?.let { TraceExpected(revision, position, it) }
-            if (!oneMove) return null
+            if (!oneMove) {
+                this.lastState = position
+                show(values, finalStage, run)
+                status("認識・探索成功: " + values.joinToString { it.label })
+                return null
+            }
             val reason = when {
                 skipReason.isNotEmpty() -> skipReason
                 direct == null || (state.gridOrCellRepair && !state.confirmedKindRepair) ||
@@ -185,15 +190,17 @@ internal class ReviewAnalysis(
                 else -> ""
             }
             if (reason.isNotEmpty()) {
+                // No arrow in armed mode, including a refused or fallback move.
+                sendResult(diagnostics())
                 onSkip(reason)
                 return null
             }
             val move = values.first().move
             val expected = QuestReviewInputPlan.outcomes(position, move, legalMoves)
-            return Suggestion(position, move, state.handCrops, expected, legalMoves)
+            return Suggestion(position, move, state.handCrops, expected, legalMoves, decidedAt)
         } catch (error: Exception) {
             if (!current()) return null
-            sendResult(diagnostics)
+            sendResult(diagnostics())
             status("エンジン解析失敗: " + error.message)
             return null
         }

@@ -4,6 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QuestReviewInputPlanTest {
+    @Test fun boardTapsAreSeparateAndTrayTimingIsUnchanged() {
+        val board = QuestReviewInputPlan.destinationAt(MoveParser.fromUsi("7g7f"))
+        val drop = QuestReviewInputPlan.destinationAt(MoveParser.fromUsi("P*5e"))
+        assertEquals(38L, QuestReviewInputPlan.TAP_MS)
+        assertEquals(76L, board)
+        assertEquals(105L, drop)
+    }
+
+    @Test fun preflightTimeIncludesWaitingForTheWindowCaptureSlot() {
+        assertTrue(QuestReviewInputPlan.fresh(0L, 7580L, 8000L))
+        assertFalse(QuestReviewInputPlan.fresh(0L, 7579L, 8000L))
+        assertFalse(QuestReviewInputPlan.fresh(0L, 8000L, 8001L))
+        assertFalse(QuestReviewInputPlan.fresh(1L, 3L, 2L))
+    }
+
     @Test fun dropUsesOnlyUniqueCountedPieceOnOwnTray() {
         val state = Sfen.parse("4k4/9/9/9/9/9/9/9/4K4 b P 1")
         val move = MoveParser.fromUsi("P*5e")
