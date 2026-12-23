@@ -12,6 +12,7 @@ public class ReviewTimingTest {
         var timing = new ReviewTiming(100);
         timing.next("認識", 145);
         timing.next("解析", 246);
+        timing.source("先読み（相手2位）");
         timing.next("入力準備", 546);
         timing.next("タップ", 576);
         timing.next("確認", 690);
@@ -19,6 +20,7 @@ public class ReviewTimingTest {
         check(result.contains("940ms") && result.contains("着手確認済"));
         check(result.contains("取得 45・認識 101・解析 300・入力準備 30・タップ 114・確認 350"));
         check(result.contains("撮影要求1回"));
+        check(result.contains("先読み（相手2位）"));
     }
 
     @Test public void timeoutCannotBeOverwrittenByLateRecognition() {

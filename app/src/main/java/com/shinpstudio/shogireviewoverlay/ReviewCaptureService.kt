@@ -44,7 +44,10 @@ class ReviewCaptureService : Service() {
             }
         }
 
+        internal fun clearForecast() { running?.forecast?.clear() }
+
         internal fun disarm() {
+            clearForecast()
             running?.active?.takeIf { it.oneMove }?.cycle?.cancel()
         }
 
@@ -84,6 +87,10 @@ class ReviewCaptureService : Service() {
     }
 
     private val workers = ReviewWorkers(this, main)
+    private val forecast = ReviewForecast(
+        open = { profile -> ForecastSearch(applicationContext, profile) },
+        failure = { error -> Log.w(TAG, "Lookahead skipped", error) },
+    )
 
     // Only the main looper writes active. It remains set across analysis -> input -> verification.
     @Volatile private var active: CaptureRequest? = null
@@ -95,6 +102,12 @@ class ReviewCaptureService : Service() {
         var gestureAt: Long? = null
         val revision = captureRevision
         private val permit = OverlayService.inputPermit()
+        val scope = if (oneMove && permit != null) ReviewForecast.Scope(
+            revision, permit, LabEngines.forecastProfile(this@ReviewCaptureService)
+        ) else null
+        val ready = forecast.take(scope)
+        var matched: ShogiPosition? = null
+        var forecastStarted = false
         val generation = OverlayService.labGenerations.next()
         val cycle: QuestReviewTurn = QuestReviewTurn(timer, oneMove) { result -> finishTurn(this, result) }
         var overlayHidden = false
@@ -138,11 +151,30 @@ class ReviewCaptureService : Service() {
         }
     }
 
+    private fun startForecast(request: CaptureRequest, outcome: ShogiPosition) {
+        val scope = request.scope ?: return
+        if (!request.current() || request.forecastStarted ||
+            scope.profile != LabEngines.forecastProfile(this)) return
+        try {
+            forecast.start(request.generation, scope, outcome, request.ready)
+            request.forecastStarted = true
+        } catch (error: Exception) {
+            forecast.clear()
+            Log.w(TAG, "Lookahead unavailable", error)
+        }
+    }
+
     private fun finishTurn(request: CaptureRequest, result: QuestReviewTurn.End) {
         if (active !== request) return
         active = null
         try {
             endCapture(request)
+            val actual = request.matched
+            if (result == QuestReviewTurn.End.CONFIRMED && actual != null && request.current()) {
+                // A human promotion choice becomes known only at this point.
+                startForecast(request, actual)
+                forecast.confirm(request.generation, actual)
+            } else forecast.clear()
             if (result != QuestReviewTurn.End.ANALYZED) invalidateCaptureLab()
             if (request.owner.inFlight) workers.retire(request.owner)
             val now = SystemClock.elapsedRealtime()
@@ -182,6 +214,7 @@ class ReviewCaptureService : Service() {
             request.generation, request.owner, geometry, hands, expected, ticket.regions,
             snapshot = { valid, callback -> ticket.owner.snapshot(ticket, valid, callback) },
             projection = { appWindow?.latestFrame }, current = current,
+            onMatched = { request.matched = it },
         )
         val promotion = suggestion.move.promote || expected.size > 1
         if (!cycle.beginInput(stamp, promotion, verifier::observe)) return
@@ -205,7 +238,10 @@ class ReviewCaptureService : Service() {
                 Log.d(TAG, "turn=${request.generation} gesture_completed=$dispatched " +
                     "press_to_gesture_ms=${now - request.startedAt}")
                 cycle.inputCompleted(dispatched, preflightToken, verifier::probe)
-                if (dispatched && current()) OverlayService.scanStateChanged()
+                if (dispatched && current()) {
+                    OverlayService.scanStateChanged()
+                    if (!promotion) expected.singleOrNull()?.let { startForecast(request, it) }
+                }
             }
         } catch (error: Exception) {
             Log.w(TAG, "Input failed", error)
@@ -334,6 +370,7 @@ class ReviewCaptureService : Service() {
 
     private fun onAppAvailabilityChanged(availability: AppWindowCapture.Availability) {
         captureRevision++
+        forecast.clear()
         active?.cycle?.cancel()
         invalidateCaptureLab()
         if (availability == AppWindowCapture.Availability.READY) {
@@ -443,7 +480,8 @@ class ReviewCaptureService : Service() {
                 else -> ""
             }
             val query = ReviewAnalysis.Query(request.revision, request.generation, request.turn,
-                request.motionOnly, request.oneMove, geometry, hands, skipReason, lastSquare, request.timing)
+                request.motionOnly, request.oneMove, geometry, hands, skipReason, lastSquare, request.timing,
+                request.ready)
             Log.d(TAG, "turn=${request.generation} fresh_frame_received")
             request.owner.submitFrame(frame, compute = { bitmap ->
                 val stamp = input?.let { QuestCaptureFingerprint.bitmap(bitmap, it.regions) }
@@ -492,6 +530,7 @@ class ReviewCaptureService : Service() {
 
     override fun onDestroy() {
         stopped = true
+        forecast.close()
         active?.cycle?.cancel()
         invalidateCaptureLab()
         if (running === this) running = null

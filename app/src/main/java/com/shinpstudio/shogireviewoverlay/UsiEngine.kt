@@ -83,24 +83,26 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
                 legalMoves: List<ShogiMove> = ShogiRules.legalMoves(position),
                 isCurrent: () -> Boolean = { true },
                 onFinalKind: (LabStage) -> Unit = {},
-                onFallback: () -> Unit = {}, runId: Long? = null): List<Candidate> {
+                onFallback: () -> Unit = {}, runId: Long? = null,
+                forecast: ReviewForecast.Profile? = null): List<Candidate> {
         if (!isCurrent()) throw CancellationException()
         val entered = SystemClock.elapsedRealtime()
-        val selected = LabEngines.selected(context)
+        val selected = forecast?.engine ?: LabEngines.selected(context)
         val bookCandidates = book?.lookup(position, count, legalMoves)
             ?: ReviewOpeningBook.lookup(context, position, count, legalMoves)
         val bookMs = SystemClock.elapsedRealtime() - entered
         if (!isCurrent()) throw CancellationException()
         if (bookCandidates.isNotEmpty()) {
             onFinalKind(LabStage.BOOK)
-            LabEngines.note("book-hit", selected, bookMs, 0, 0, null, bookCandidates.size, runId = runId)
+            if (forecast == null)
+                LabEngines.note("book-hit", selected, bookMs, 0, 0, null, bookCandidates.size, runId = runId)
             return bookCandidates
         }
         try {
             return search(selected, sfen, position, count, millis, onProgress, legalMoves, bookMs,
-                isCurrent, onFinalKind, runId)
+                isCurrent, onFinalKind, runId, forecast = forecast)
         } catch (error: Exception) {
-            if (selected != LabEngine.MINI || legalMoves.isEmpty() ||
+            if (forecast != null || selected != LabEngine.MINI || legalMoves.isEmpty() ||
                     error is InterruptedException || error is CancellationException ||
                     !isCurrent() || Thread.currentThread().isInterrupted) throw error
             close()
@@ -111,11 +113,12 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
         }
     }
 
-    // Only a handshake. Position and go are exclusive to an explicit analysis on a book miss.
+    // Only a handshake. A separate, bounded forecast session never uses this worker.
     @Synchronized
     internal fun warmUp(current: () -> Boolean) {
         if (!keepAlive || session != null || !current()) return
-        val commands = UsiSearchCommands(OverlaySettings.count(context), LabEngines.thinkMillis(context),
+        // Only the armed one-move path schedules this handshake.
+        val commands = UsiSearchCommands(1, LabEngines.thinkMillis(context),
             OverlaySettings.threads(context), OverlaySettings.hashMb(context))
         readySession(LabEngines.selected(context), commands, commands.candidateCount)
     }
@@ -154,12 +157,13 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
     private fun search(engine: LabEngine, sfen: String, position: ShogiPosition, count: Int, millis: Int,
                        onProgress: ((List<Candidate>) -> Unit)?, legalMoves: List<ShogiMove>,
                        bookMs: Long, isCurrent: () -> Boolean, onFinalKind: (LabStage) -> Unit, runId: Long?,
-                       fallback: Boolean = false): List<Candidate> {
+                       fallback: Boolean = false, forecast: ReviewForecast.Profile? = null): List<Candidate> {
         require(legalMoves.isNotEmpty()) { "合法手なし（詰み等）" }
         val started = SystemClock.elapsedRealtime()
         if (!isCurrent()) throw CancellationException()
         val commands = UsiSearchCommands(count, millis,
-            OverlaySettings.threads(context), OverlaySettings.hashMb(context))
+            forecast?.threads ?: OverlaySettings.threads(context),
+            forecast?.hashMb ?: OverlaySettings.hashMb(context))
         val wanted = minOf(commands.candidateCount, legalMoves.size)
         val previous = session
         val active = readySession(engine, commands, wanted)
@@ -239,7 +243,15 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
                     else -> "エンジン応答 $bestmove を合法手として確認できません（PV ${multiPv.size}件）"
                 }
             }
-            LabEngines.note(
+            // Only store a completed legal result. A provisional PV can disagree
+            // with bestmove on a stop boundary. Do not speculate from it.
+            if (forecast != null) {
+                if (parsed.first().move.usi() != bestmove) return emptyList()
+                // A missing MultiPV rank must not promote a lower-ranked line.
+                if (multiPv.isNotEmpty() && multiPv.withIndex().any { (i, pv) -> pv.rank != i + 1 })
+                    return emptyList()
+            }
+            if (forecast == null) LabEngines.note(
                 if (fallback) "book-miss-fallback" else "book-miss", engine, bookMs, bootMs,
                 SystemClock.elapsedRealtime() - searchStart, result.depth, parsed.size,
                 result.firstPreviewMs, runId)
@@ -252,4 +264,20 @@ class UsiEngine(private val context: Context, private val keepAlive: Boolean = f
             if (!keepAlive) close()
         }
     }
+}
+
+/** A single short-lived session for one branch set. Never takes the
+ * foreground process lock or writes its progress, fallback or timing state. */
+internal class ForecastSearch(context: Context, private val profile: ReviewForecast.Profile) :
+    ReviewForecast.Search {
+    private val engine = UsiEngine(context, keepAlive = true)
+
+    override fun candidates(position: ShogiPosition, count: Int, legal: List<ShogiMove>,
+                            current: () -> Boolean): List<Candidate> {
+        val canonical = position.copy(ply = 1)
+        return engine.analyze(ReviewStateTracker.format(canonical), canonical, count, profile.millis,
+            legalMoves = legal, isCurrent = current, forecast = profile)
+    }
+
+    override fun close() = engine.close()
 }

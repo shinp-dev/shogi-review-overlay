@@ -78,6 +78,10 @@ class QuestInputSettlementTest {
         val choices = QuestReviewInputPlan.outcomes(before, MoveParser.fromUsi("5d5c+"))
         assertEquals(2, choices.size)
         assertFalse(QuestInputSettlement.matches(choices, choices[0], false) { choices[1] })
-        for (choice in choices) assertTrue(QuestInputSettlement.matches(choices, choice, false) { choice })
+        for (choice in choices) {
+            assertTrue(QuestInputSettlement.matches(choices, choice, false) { choice })
+            assertEquals(choice, QuestInputSettlement.matchingOutcome(choices, choice, false) { choice })
+        }
+        assertNull(QuestInputSettlement.matchingOutcome(choices, choices[0], false) { choices[1] })
     }
 }

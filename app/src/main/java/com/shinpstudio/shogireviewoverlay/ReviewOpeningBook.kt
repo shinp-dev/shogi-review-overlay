@@ -54,6 +54,11 @@ internal object ReviewOpeningBook {
     private fun swapCase(ch: Char): Char =
         if (ch.isUpperCase()) ch.lowercaseChar() else ch.uppercaseChar()
 
+    // The bundled 2,252,115 positions all use Black to move. Prefer that
+    // orientation first. Keep the opposite lookup for other compatible books.
+    fun lookupOrder(turn: Side): List<Boolean> =
+        if (turn == Side.WHITE) listOf(true, false) else listOf(false, true)
+
     // The published petabook uses flipped positions to reduce its size.
     fun flippedKey(sfen: String): String {
         val parts = key(sfen).split(" ")
@@ -100,7 +105,7 @@ internal object ReviewOpeningBook {
                 val legal = legalMoves.associateBy { it.usi() }
                 val result = mutableListOf<Candidate>()
                 val sfen = ReviewStateTracker.format(position)
-                for (flipped in listOf(false, true)) {
+                for (flipped in lookupOrder(position.turn)) {
                     val lookupKey = if (flipped) flippedKey(sfen) else key(sfen)
                     db.rawQuery("SELECT moves FROM book WHERE position = ?", arrayOf(lookupKey)).use { cursor ->
                         if (cursor.moveToFirst()) {
@@ -109,7 +114,7 @@ internal object ReviewOpeningBook {
                             while (bytes.remaining() >= 8 && result.size < count.coerceIn(1, 3)) {
                                 val code = bytes.short.toInt() and 0xffff
                                 val score = bytes.short.toInt()
-                                bytes.int // depth was used to order the candidates at build time
+                                bytes.int // already ordered by score, then depth at build time
                                 val usi = decodeMove(code) ?: continue
                                 val move = legal[if (flipped) flippedMove(usi) else usi] ?: continue
                                 result += Candidate(move, score, "定跡 " + move.japanese(position))

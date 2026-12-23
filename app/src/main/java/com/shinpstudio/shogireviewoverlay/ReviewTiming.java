@@ -7,6 +7,11 @@ final class ReviewTiming {
     private String phase = "取得";
     private final StringBuilder durations = new StringBuilder();
     private String report;
+    private String source = "";
+
+    synchronized void source(String name) {
+        if (report == null) source = "　" + name;
+    }
 
     ReviewTiming(long startedAt) {
         start = boundary = startedAt;
@@ -33,7 +38,7 @@ final class ReviewTiming {
             case CANCELLED -> "中止";
         };
         String count = observations > 0 ? "（撮影要求" + observations + "回）" : "";
-        report = "直前の操作　" + (end - start) + "ms　" + outcome + "\n" + durations + count + "　単位 ms";
+        report = "直前の操作　" + (end - start) + "ms　" + outcome + source + "\n" + durations + count + "　単位 ms";
         return report;
     }
 }

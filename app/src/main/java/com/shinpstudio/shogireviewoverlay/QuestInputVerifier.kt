@@ -16,6 +16,7 @@ internal class QuestInputVerifier(
     private val snapshot: (() -> Boolean, (QuestWindowShot?) -> Unit) -> Unit,
     private val projection: () -> CaptureLease<Image>?,
     private val current: () -> Boolean,
+    private val onMatched: (ShogiPosition) -> Unit,
 ) {
     private val tag = "ShogiReviewOneMove"
 
@@ -114,6 +115,7 @@ internal class QuestInputVerifier(
             val matches = worker.usesV8 &&
                 QuestInputSettlement.confirmsProjection(expected, early.position, stamp, early.stamp)
             Log.d(tag, "turn=$generation verify=${sample.id} hybrid=true sameFrame=true expected=$matches")
+            if (matches) onMatched(early.position)
             sample.verified(matches)
             return
         }
@@ -127,20 +129,24 @@ internal class QuestInputVerifier(
                 val key = QuestCaptureFingerprint.bitmap(copy, regions)
                 // The early pair must still match the latest projection exactly.
                 // Only two stable window captures permit a cross-source color difference.
-                val matches = if (hybrid) {
-                    worker.usesV8 && QuestInputSettlement.confirmsProjection(expected, early?.position, stamp, key)
-                } else key != null && QuestInputSettlement.matches(
+                if (key == null) return@checkImages null
+                val outcome = if (hybrid) {
+                    early?.position?.takeIf {
+                        worker.usesV8 && QuestInputSettlement.confirmsProjection(expected, it, stamp, key)
+                    }
+                } else QuestInputSettlement.matchingOutcome(
                     expected, reusable?.position ?: read(window), key == stamp
                 ) { read(copy, independent = true) }
-                Log.d(tag, "turn=$generation hybrid=$hybrid sourcesEqual=${key == stamp} sameOutcome=$matches " +
+                Log.d(tag, "turn=$generation hybrid=$hybrid sourcesEqual=${key == stamp} sameOutcome=${outcome != null} " +
                     "prepared_hit=${reusable != null}")
-                if (matches) key else null
+                outcome?.let { key to it }
             }) { result ->
                 if (!current()) { sample.cancel(); return@submitFrame }
                 result.exceptionOrNull()?.let { Log.w(tag, "Verification failed", it) }
-                val key = result.getOrNull()
-                val unchanged = key != null && projectionUnchanged(frame, key)
-                Log.d(tag, "turn=$generation verify=${sample.id} expected=${key != null} current=$unchanged")
+                val match = result.getOrNull()
+                val unchanged = match != null && projectionUnchanged(frame, match.first)
+                Log.d(tag, "turn=$generation verify=${sample.id} expected=${match != null} current=$unchanged")
+                if (match != null && unchanged) onMatched(match.second)
                 sample.verified(unchanged)
             }
         } catch (error: Exception) {

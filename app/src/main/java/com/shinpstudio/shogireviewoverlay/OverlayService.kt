@@ -52,6 +52,7 @@ class OverlayService : Service() {
 
         // End any queued or currently drawn result when the analysis input/settings change.
         internal fun invalidateLab() {
+            ReviewCaptureService.clearForecast()
             val marker = labGenerations.next()
             val owner = running ?: return
             Handler(Looper.getMainLooper()).post {
@@ -596,6 +597,7 @@ class OverlayService : Service() {
     }
 
     private fun closeSession() {
+        ReviewCaptureService.clearForecast()
         if (closing) return
         closing = true
         reviewInput.close()
@@ -693,6 +695,7 @@ class OverlayService : Service() {
     }
 
     private fun showCalibration() {
+        ReviewCaptureService.clearForecast()
         labGenerations.next()
         clearLab()
         calibrating = true
@@ -715,6 +718,7 @@ class OverlayService : Service() {
     override fun onDestroy() {
         closing = true
         reviewInput.close()
+        ReviewCaptureService.clearForecast()
         clearLab()
         if (running === this) running = null
         clearControls()

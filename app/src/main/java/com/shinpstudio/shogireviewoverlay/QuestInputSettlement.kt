@@ -17,8 +17,14 @@ internal object QuestInputSettlement {
     fun matches(
         outcomes: List<ShogiPosition>, window: ShogiPosition?, samePixels: Boolean,
         readProjection: () -> ShogiPosition?,
-    ): Boolean {
-        val outcome = outcomes.firstOrNull { expected(window, it) } ?: return false
-        return samePixels || expected(readProjection(), outcome)
+    ): Boolean = matchingOutcome(outcomes, window, samePixels, readProjection) != null
+
+    // Keep the actual legal outcome, including the user's promotion choice.
+    fun matchingOutcome(
+        outcomes: List<ShogiPosition>, window: ShogiPosition?, samePixels: Boolean,
+        readProjection: () -> ShogiPosition?,
+    ): ShogiPosition? {
+        val outcome = outcomes.firstOrNull { expected(window, it) } ?: return null
+        return outcome.takeIf { samePixels || expected(readProjection(), it) }
     }
 }
