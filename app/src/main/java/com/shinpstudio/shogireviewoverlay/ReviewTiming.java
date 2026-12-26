@@ -9,6 +9,12 @@ final class ReviewTiming {
     private String report;
     private String source = "";
 
+    private long preflightMs = -1;
+
+    synchronized void preflightWait(long ms) {
+        if (report == null) preflightMs = Math.max(0, ms);
+    }
+
     synchronized void source(String name) {
         if (report == null) source = "　" + name;
     }
@@ -37,7 +43,9 @@ final class ReviewTiming {
             case INPUT_FAILED -> "入力失敗";
             case CANCELLED -> "中止";
         };
-        String count = observations > 0 ? "（撮影要求" + observations + "回）" : "";
+        String count = observations > 0 ? "（撮影要求" + observations + "回）" :
+            result == QuestReviewTurn.End.CONFIRMED ? "（画面共有で確認）" : "";
+        if (preflightMs >= 0) count += "　入力準備のうち撮影待ち " + preflightMs;
         report = "直前の操作　" + (end - start) + "ms　" + outcome + source + "\n" + durations + count + "　単位 ms";
         return report;
     }

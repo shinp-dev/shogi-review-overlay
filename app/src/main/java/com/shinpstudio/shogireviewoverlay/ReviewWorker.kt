@@ -45,6 +45,15 @@ internal class ReviewWorker(private val context: Context, private val main: Hand
         }, "shogi-review-start").start()
     }
 
+    // Main looper only. A confirmation can authorize exact classifier input
+    // reuse on the next press on this worker, never reuse of a position.
+    var verifiedFor: ReviewInputSession.Permit? = null
+    fun takeVerifiedTiles(permit: ReviewInputSession.Permit?): Boolean {
+        val previous = verifiedFor
+        verifiedFor = null
+        return previous != null && previous === permit
+    }
+
     // Count on main. A final comparison may queue behind one speculative read,
     // but two image tasks never use the recognizer concurrently.
     private var pending = 0

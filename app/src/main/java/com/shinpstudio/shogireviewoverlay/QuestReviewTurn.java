@@ -14,13 +14,24 @@ public final class QuestReviewTurn {
     }
 
     enum End { ANALYZED, CONFIRMED, CANCELLED, FRAME_TIMEOUT, SCAN_TIMEOUT, INPUT_FAILED, UNCONFIRMED }
-    private enum Phase { START, FRAME, SCAN, PRECHECK, GESTURE, WAIT, SNAPSHOT, VERIFY, DONE }
+    private enum Phase { START, FRAME, SCAN, PRECHECK, GESTURE, WAIT, RECHECK, SNAPSHOT, VERIFY, DONE }
 
     private static final long FRAME_MS = 950;
     private static final long PROBE_MS = 50;
     private static final long FIRST_SAMPLE_MS = 200;
     private static final long STABLE_MS = 300;
+    // A slow surface change must not consume the normal window retry budget.
+    private static final long RECHECK_MS = 90;
     private static final long SNAPSHOT_MS = 850;
+    // Shared by turns in one capture service, main looper only. A device
+    // that cannot refresh a static board should not pay a timeout per press.
+    static final class RefreshPolicy {
+        private long retryAt;
+        boolean available(long now) { return now >= retryAt; }
+        void defer(long now) { retryAt = now + 5_000; }
+    }
+
+    private final RefreshPolicy refreshPolicy;
     private final Timer timer;
     private final boolean oneMove;
     private final Consumer<End> onEnd;
@@ -39,10 +50,18 @@ public final class QuestReviewTurn {
     private final Runnable frameTimeout = () -> finish(End.FRAME_TIMEOUT);
     private final Runnable expire = this::expire;
     private final Runnable poll = this::poll;
+    private final Runnable windowFallback = () -> {
+        if (in(Phase.RECHECK)) pollWindow();
+    };
     private final Runnable missing = () -> sampled(new Sample(sequence), null, 0);
     private Stability evidence;
 
     QuestReviewTurn(Timer timer, boolean oneMove, Consumer<End> onEnd) {
+        this(timer, oneMove, new RefreshPolicy(), onEnd);
+    }
+
+    QuestReviewTurn(Timer timer, boolean oneMove, RefreshPolicy refreshPolicy, Consumer<End> onEnd) {
+        this.refreshPolicy = refreshPolicy;
         this.timer = timer;
         this.oneMove = oneMove;
         this.onEnd = onEnd;
@@ -76,6 +95,7 @@ public final class QuestReviewTurn {
         timer.remove(frameTimeout);
         timer.remove(expire);
         timer.remove(poll);
+        timer.remove(windowFallback);
         timer.remove(missing);
         if (probe != null) timer.remove(probe);
         probe = null;
@@ -165,12 +185,14 @@ public final class QuestReviewTurn {
         }
     }
 
-    // A direct, expected reading of the selected application can replace only
-    // the FIRST observation. The two capture clocks are never compared.
+    // A direct, expected reading can provide the first observation. Compare
+    // timestamps only within one source, never across the two capture APIs.
     public final class Projection {
         private final long observedAt = timer.now();
         private final long firstPoll;
         private String stamp;
+        private long frameNanos;
+        private Consumer<Recheck> refresh;
 
         private Projection(long firstPoll) {
             this.firstPoll = firstPoll;
@@ -182,8 +204,14 @@ public final class QuestReviewTurn {
         }
 
         boolean offer(String key, long frameTime) {
+            return offer(key, frameTime, null);
+        }
+
+        boolean offer(String key, long frameTime, Consumer<Recheck> refresh) {
             if (key == null || key.equals(evidence.before) || !canRead(frameTime)) return false;
             stamp = key;
+            frameNanos = frameTime;
+            this.refresh = refresh;
             projected = this;
             timer.remove(poll);
             timer.post(poll, Math.max(0, observedAt + STABLE_MS - timer.now()));
@@ -202,6 +230,62 @@ public final class QuestReviewTurn {
 
     private void poll() {
         if (!in(Phase.WAIT)) return;
+        if (projected == null || projected.refresh == null || !refreshPolicy.available(timer.now())) {
+            pollWindow();
+            return;
+        }
+        phase = Phase.RECHECK;
+        Recheck check = new Recheck(projected);
+        timer.post(windowFallback, RECHECK_MS);
+        try {
+            projected.refresh.accept(check);
+        } catch (RuntimeException error) {
+            check.unavailable();
+        }
+    }
+
+    // One new reader attachment, one result, no reference to an input action.
+    // A timed-out callback cannot enter the independent window path a second time.
+    public final class Recheck {
+        private final Projection first;
+        private final long until = timer.now() + RECHECK_MS;
+
+        private Recheck(Projection first) { this.first = first; }
+
+        boolean awaiting() {
+            if (!in(Phase.RECHECK)) return false;
+            if (timer.now() < until) return true;
+            unavailable();
+            return false;
+        }
+
+        void unavailable() {
+            if (!in(Phase.RECHECK)) return;
+            timer.remove(windowFallback);
+            pollWindow();
+        }
+
+        void complete(String key, long frameNanos, Runnable onMatch) {
+            if (!awaiting()) return;
+            if (key == null || !first.stamp.equals(key)) {
+                // A changed image breaks continuity. Require two new window samples.
+                projected = null;
+                unavailable();
+                return;
+            }
+            if (frameNanos <= first.frameNanos || timer.now() - first.observedAt < STABLE_MS ||
+                    frameNanos - first.frameNanos < STABLE_MS * 1_000_000L) {
+                unavailable();
+                return;
+            }
+            timer.remove(windowFallback);
+            onMatch.run();
+            finish(End.CONFIRMED);
+        }
+    }
+
+    private void pollWindow() {
+        if (phase == Phase.RECHECK) refreshPolicy.defer(timer.now());
         phase = Phase.SNAPSHOT;
         ++sequence;
         snapshotDeadline = timer.now() + SNAPSHOT_MS;
